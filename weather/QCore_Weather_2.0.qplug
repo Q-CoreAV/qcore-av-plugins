@@ -1,0 +1,698 @@
+-- QCore_Weather_2.0.qplug
+-- Q-Core AV – Väder för Q-SYS i samma stilfamilj som Huvudmeny
+-- 8 stilar på stadsväljaren: Classic, Pills, Dots, Bordered, Track, Compact, Progress, Steps
+-- Panelstorlek: TSC-101-G3 / TSC-70-G3 / TSC-50-G3
+
+PluginInfo = {
+  Name = "Q-Core AV~Weather",
+  Version = "2.0",
+  BuildVersion = "2.0.0.0",
+  Id = "a7520906-9b67-45d2-92cc-5f72b253010f",
+  Author = "Q-Core AV",
+  Description = "Väder med flera städer, ikoner och 8 grafiska stilar",
+  ShowDebug = true,
+}
+
+------------------------------------------------------------------------
+-- KONSTANTER
+------------------------------------------------------------------------
+local PANELS = {
+  -- Verifiera exakt upplösning mot databladen för G3
+  ["TSC-101-G3"] = { W = 1280, H = 800, days = 5, hours = 7, tiles = 4 },
+  ["TSC-70-G3"]  = { W = 1280, H = 800, days = 5, hours = 6, tiles = 4 },
+  ["TSC-50-G3"]  = { W = 1280, H = 720, days = 3, hours = 5, tiles = 2 },
+}
+local PANEL_NAMES = { "TSC-101-G3", "TSC-70-G3", "TSC-50-G3" }
+local StyleNames  = { "Classic", "Pills", "Dots", "Bordered", "Track", "Compact", "Progress", "Steps" }
+local FONT = "Montserrat"
+
+-- Svenskt tangentbord: 3 rader bokstäver
+local KEY_ROWS = {
+  { "Q","W","E","R","T","Y","U","I","O","P","Å" },
+  { "A","S","D","F","G","H","J","K","L","Ö","Ä" },
+  { "Z","X","C","V","B","N","M","-" },
+}
+local KEYS_UP, KEYS_LO = {}, {
+  "q","w","e","r","t","y","u","i","o","p","å",
+  "a","s","d","f","g","h","j","k","l","ö","ä",
+  "z","x","c","v","b","n","m","-" }
+for _, row in ipairs(KEY_ROWS) do for _, k in ipairs(row) do table.insert(KEYS_UP, k) end end
+local NKEYS = #KEYS_UP
+
+local MAXCITIES = 6
+local DEFAULT_CITIES = { "Stockholm, SE", "London, GB", "New York, US", "Tokyo, JP", "Sydney, AU", "Paris, FR" }
+
+-- "Paris, FR" -> "Paris", "FR"   |   "Paris" -> "Paris", nil
+local function SplitCity(s)
+  s = tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", "")
+  local city, cc = s:match("^(.-)%s*,%s*(%a%a)$")
+  if city and city ~= "" then return city, cc:upper() end
+  return s, nil
+end
+
+local Accents = {
+  ["Lila"] = {124,58,237},
+  ["Rosa"] = {219,39,119},
+  ["Blå"]  = {37,99,235},
+  ["Grön"] = {16,185,129},
+}
+
+local THEMES = {
+  Ljus = { bg = {243,244,246}, card = {255,255,255}, off = {243,244,246}, border = {209,213,219},
+           text = {31,31,41}, muted = {140,145,160} },
+  ["Mörk"] = { bg = {17,19,26}, card = {30,33,43}, off = {40,44,56}, border = {55,60,75},
+           text = {236,238,244}, muted = {140,145,160} },
+}
+
+------------------------------------------------------------------------
+-- FÄRGHJÄLP
+------------------------------------------------------------------------
+local function HexToRgb(hex)
+  local r, g, b = tostring(hex or ""):match("#?(%x%x)(%x%x)(%x%x)")
+  if r then return { tonumber(r,16), tonumber(g,16), tonumber(b,16) } end
+end
+
+local function Mix(c, t, a)
+  return { math.floor(c[1] + (t[1]-c[1])*a + 0.5),
+           math.floor(c[2] + (t[2]-c[2])*a + 0.5),
+           math.floor(c[3] + (t[3]-c[3])*a + 0.5) }
+end
+
+local function BuildColors(props)
+  local C = {}
+  for k, v in pairs(THEMES[props["Tema"].Value] or THEMES.Ljus) do C[k] = v end
+  local a = Accents[props["Accentfärg"].Value]
+  if not a then a = HexToRgb(props["Egen accent"].Value) or Accents["Lila"] end
+  local dark = props["Tema"].Value == "Mörk"
+  return C, { c = a, tint = Mix(a, C.card, dark and 0.7 or 0.85) }
+end
+
+-- Hörnradie följer stilen så att hela gränssnittet hänger ihop
+local function StyleRadius(style)
+  if style == "Bordered" then return 0 end
+  if style == "Pills" or style == "Compact" or style == "Dots" then return 24 end
+  return 16
+end
+
+------------------------------------------------------------------------
+-- DESIGN-TID
+------------------------------------------------------------------------
+function GetColor(props) return {124,58,237} end
+function GetPrettyName(props) return "Väder (" .. props["Stil"].Value .. ")" end
+function GetPages(props) return { { name = "Väder" } } end
+
+function GetProperties()
+  return {
+    { Name = "Panel Model", Type = "enum", Choices = PANEL_NAMES, Value = "TSC-101-G3" },
+    { Name = "Stil",        Type = "enum", Choices = StyleNames, Value = "Pills" },
+    { Name = "Tema",        Type = "enum", Choices = { "Ljus", "Mörk" }, Value = "Ljus" },
+    { Name = "Accentfärg",  Type = "enum", Choices = { "Lila", "Rosa", "Blå", "Grön", "Egen" }, Value = "Lila" },
+    { Name = "Egen accent", Type = "string", Value = "#7C3AED" },
+    { Name = "Antal städer", Type = "integer", Min = 1, Max = MAXCITIES, Value = 5 },
+    { Name = "Stad 1", Type = "string", Value = DEFAULT_CITIES[1] },
+    { Name = "Stad 2", Type = "string", Value = DEFAULT_CITIES[2] },
+    { Name = "Stad 3", Type = "string", Value = DEFAULT_CITIES[3] },
+    { Name = "Stad 4", Type = "string", Value = DEFAULT_CITIES[4] },
+    { Name = "Stad 5", Type = "string", Value = DEFAULT_CITIES[5] },
+    { Name = "Stad 6", Type = "string", Value = DEFAULT_CITIES[6] },
+    { Name = "Units",       Type = "enum", Choices = { "Metric", "Imperial" }, Value = "Metric" },
+    { Name = "Update Interval (min)", Type = "integer", Min = 5, Max = 60, Value = 15 },
+    { Name = "Language",    Type = "enum", Choices = { "Svenska", "English" }, Value = "Svenska" },
+  }
+end
+
+function RectifyProperties(props)
+  props["Egen accent"].IsHidden = props["Accentfärg"].Value ~= "Egen"
+  local n = props["Antal städer"].Value
+  for i = 1, MAXCITIES do props["Stad " .. i].IsHidden = (i > n) end
+  return props
+end
+
+function GetControls(props)
+  local n = props["Antal städer"].Value
+  return {
+    { Name = "CityName",    ControlType = "Text", Count = n, UserPin = true, PinStyle = "Both" },
+    { Name = "CitySelect",  ControlType = "Button", ButtonType = "Toggle", Count = n, UserPin = true, PinStyle = "Both" },
+    { Name = "Mark",        ControlType = "Button", ButtonType = "Toggle", Count = n },
+    { Name = "Num",         ControlType = "Button", ButtonType = "Toggle", Count = n },
+    { Name = "Prev",        ControlType = "Button", ButtonType = "Trigger", UserPin = true, PinStyle = "Input" },
+    { Name = "Next",        ControlType = "Button", ButtonType = "Trigger", UserPin = true, PinStyle = "Input" },
+    { Name = "CityCurrent", ControlType = "Indicator", IndicatorType = "Text" },
+    { Name = "CityNow",     ControlType = "Indicator", IndicatorType = "Text", UserPin = true, PinStyle = "Output" },
+    { Name = "Search",      ControlType = "Text", UserPin = true, PinStyle = "Input" },
+    { Name = "TempNow",     ControlType = "Indicator", IndicatorType = "Text", UserPin = true, PinStyle = "Output" },
+    { Name = "Condition",   ControlType = "Indicator", IndicatorType = "Text", UserPin = true, PinStyle = "Output" },
+    { Name = "FeelsLike",   ControlType = "Indicator", IndicatorType = "Text" },
+    { Name = "IconNow",     ControlType = "Indicator", IndicatorType = "Text" },
+    { Name = "Stat",        ControlType = "Indicator", IndicatorType = "Text", Count = 4 },
+    { Name = "DayName",     ControlType = "Indicator", IndicatorType = "Text", Count = 5 },
+    { Name = "DayIcon",     ControlType = "Indicator", IndicatorType = "Text", Count = 5 },
+    { Name = "DayHigh",     ControlType = "Indicator", IndicatorType = "Text", Count = 5 },
+    { Name = "DayLow",      ControlType = "Indicator", IndicatorType = "Text", Count = 5 },
+    { Name = "HourLabel",   ControlType = "Indicator", IndicatorType = "Text", Count = 7 },
+    { Name = "HourIcon",    ControlType = "Indicator", IndicatorType = "Text", Count = 7 },
+    { Name = "HourTemp",    ControlType = "Indicator", IndicatorType = "Text", Count = 7 },
+    { Name = "Status",      ControlType = "Indicator", IndicatorType = "Text" },
+    { Name = "SearchBtn",   ControlType = "Button", ButtonType = "Trigger" },
+    { Name = "KeyboardOpen", ControlType = "Button", ButtonType = "Toggle", UserPin = true, PinStyle = "Both" },
+    { Name = "KbABg",       ControlType = "Button", ButtonType = "Toggle" },
+    { Name = "KbText",      ControlType = "Indicator", IndicatorType = "Text" },
+    { Name = "KbKey",       ControlType = "Button", ButtonType = "Toggle", Count = NKEYS },
+    { Name = "KbBack",     ControlType = "Button", ButtonType = "Toggle" },
+    { Name = "KbSpace",    ControlType = "Button", ButtonType = "Toggle" },
+    { Name = "KbClear",    ControlType = "Button", ButtonType = "Toggle" },
+    { Name = "KbClose",    ControlType = "Button", ButtonType = "Toggle" },
+    { Name = "KbOK",       ControlType = "Button", ButtonType = "Toggle" },
+  }
+end
+
+function GetControlLayout(props)
+  local layout, graphics = {}, {}
+  local P     = PANELS[props["Panel Model"].Value]
+  local style = props["Stil"].Value
+  local n     = props["Antal städer"].Value
+  local SV    = props["Language"].Value == "Svenska"
+  local C, A  = BuildColors(props)
+  local RAD   = StyleRadius(style)
+  local W, H  = P.W, P.H
+  local M, pad, g = 32, 16, 8
+
+  local function Card(x, y, w, h, fill, radius)
+    table.insert(graphics, { Type = "GroupBox", Fill = fill or C.card, StrokeColor = C.border,
+      StrokeWidth = (fill == nil) and 1 or 0, CornerRadius = radius or RAD,
+      Position = {x, y}, Size = {w, h} })
+  end
+  local function Label(text, x, y, w, h, size, color, align, bold)
+    table.insert(graphics, { Type = "Text", Text = text, Font = FONT, FontSize = size,
+      FontStyle = bold and "Bold" or nil, Color = color or C.muted,
+      HTextAlign = align or "Left", Position = {x, y}, Size = {w, h} })
+  end
+  local function Txt(name, x, y, w, h, size, color, align, bold)
+    layout[name] = { Style = "Text", IsReadOnly = true, Position = {x, y}, Size = {w, h},
+      Font = FONT, FontSize = size, FontStyle = bold and "Bold" or nil,
+      Color = {0,0,0,0}, TextColor = color or C.text, StrokeWidth = 0,
+      HTextAlign = align or "Left" }
+  end
+  local function Btn(t)
+    local d = { Style = "Button", ButtonStyle = "Toggle", StrokeWidth = 0, StrokeColor = C.border,
+      Font = FONT, FontSize = 15, TextColor = C.text, UnlinkOffColor = true }
+    for k, v in pairs(t) do d[k] = v end
+    return d
+  end
+
+  -- Sidbakgrund
+  table.insert(graphics, { Type = "GroupBox", Fill = C.bg, StrokeWidth = 0, Position = {0,0}, Size = {W,H} })
+
+  ---------------- TOPPRAD: sök + status ----------------
+  -- Sökfältet är en enda synlig knapp; texten sätts i runtime
+  local sX, sY, sW, sH = M, 24, 420, 48
+  layout["SearchBtn"] = Btn{ ButtonStyle = "Trigger", Legend = "   " .. (SV and "Sök stad…" or "Search city…"),
+    FontSize = 15, Color = C.off, OffColor = C.card, TextColor = C.muted,
+    StrokeColor = C.border, StrokeWidth = 1, CornerRadius = (RAD == 0) and 0 or 16,
+    HTextAlign = "Left", Position = {sX, sY}, Size = {sW, sH} }
+  Txt("Status", W - M - 360, 34, 360, 28, 13, C.muted, "Right")
+
+  ---------------- STADSVÄLJARE (8 stilar) ----------------
+  local ih   = (style == "Steps") and 84 or 52
+  local selY = 92
+  local selH = ih + 2*pad
+  Card(M, selY, W - 2*M, selH)
+
+  local x0, a = M + pad, 40
+  local arrows = (style == "Compact")
+  local ax = arrows and (a + g) or 0
+  local avail = W - 2*M - 2*pad - 2*ax
+  local items = {}
+
+  if arrows then
+    local round = true
+    layout["Prev"] = Btn{ ButtonStyle = "Trigger", Legend = "‹", Color = C.off, OffColor = C.card,
+      TextColor = C.muted, FontSize = 22, CornerRadius = a/2, StrokeWidth = 1,
+      Position = {x0, selY + selH/2 - a/2}, Size = {a, a} }
+    layout["Next"] = Btn{ ButtonStyle = "Trigger", Legend = "›", Color = C.off, OffColor = C.card,
+      TextColor = C.muted, FontSize = 22, CornerRadius = a/2, StrokeWidth = 1,
+      Position = {W - M - pad - a, selY + selH/2 - a/2}, Size = {a, a} }
+  end
+
+  if style == "Compact" then
+    Txt("CityCurrent", x0 + ax, selY + selH/2 - 20, avail, 40, 20, C.text, "Center", true)
+  else
+    local iw = math.floor((avail - (n-1)*g) / n)
+    for i = 1, n do items[i] = { x = x0 + (i-1)*(iw + g), y = selY + pad, w = iw, h = ih } end
+    local fs = (iw < 120) and 13 or 15
+    local first, last = items[1], items[n]
+
+    if style == "Track" then
+      table.insert(graphics, { Type = "GroupBox", Fill = C.border, StrokeWidth = 0,
+        Position = {first.x, first.y + first.h - 3}, Size = {last.x + last.w - first.x, 2} })
+    end
+
+    for i = 1, n do
+      local r, key = items[i], "CitySelect " .. i
+      local name = SplitCity(props["Stad " .. i].Value)
+      if name == "" then name = "Stad " .. i end
+      if style == "Classic" then
+        layout[key] = Btn{ Legend = name, FontSize = fs, Color = A.c, OffColor = C.off,
+          CornerRadius = 12, Position = {r.x, r.y}, Size = {r.w, r.h} }
+      elseif style == "Pills" then
+        layout[key] = Btn{ Legend = name, FontSize = fs, Color = A.c, OffColor = C.card,
+          StrokeWidth = 1, CornerRadius = r.h/2, Position = {r.x, r.y}, Size = {r.w, r.h} }
+      elseif style == "Bordered" then
+        layout[key] = Btn{ Legend = name, FontSize = fs, Color = A.tint, OffColor = C.card,
+          TextColor = A.c, StrokeWidth = 1, CornerRadius = 0, Position = {r.x, r.y}, Size = {r.w, r.h} }
+      elseif style == "Track" then
+        layout[key] = Btn{ Legend = name, FontSize = fs, Color = A.tint, OffColor = C.card,
+          CornerRadius = 8, Position = {r.x, r.y}, Size = {r.w, r.h - 10} }
+        layout["Mark " .. i] = Btn{ Legend = "", IsReadOnly = true, Color = A.c, OffColor = C.border,
+          CornerRadius = 3, Position = {r.x + 8, r.y + r.h - 5}, Size = {r.w - 16, 5} }
+      elseif style == "Dots" then
+        layout[key] = Btn{ Legend = name, FontSize = fs, Color = C.card, OffColor = C.card,
+          Position = {r.x, r.y}, Size = {r.w, r.h - 16} }
+        layout["Mark " .. i] = Btn{ Legend = "", IsReadOnly = true, Color = A.c, OffColor = C.border,
+          CornerRadius = 5, Position = {r.x + r.w/2 - 5, r.y + r.h - 12}, Size = {10, 10} }
+      elseif style == "Progress" then
+        local ext = (i < n) and g or 0
+        layout[key] = Btn{ Legend = name, FontSize = fs, Color = A.tint, OffColor = C.card,
+          CornerRadius = 8, Position = {r.x, r.y}, Size = {r.w, r.h - 12} }
+        layout["Mark " .. i] = Btn{ Legend = "", IsReadOnly = true, Color = A.c, OffColor = C.off,
+          CornerRadius = 0, Position = {r.x, r.y + r.h - 6}, Size = {r.w + ext, 6} }
+      elseif style == "Steps" then
+        local s = 36
+        local cx = r.x + r.w/2 - s/2
+        layout[key] = Btn{ Legend = name, FontSize = fs, Color = A.tint, OffColor = C.card,
+          CornerRadius = 8, Position = {r.x, r.y + s + 8}, Size = {r.w, r.h - s - 8} }
+        layout["Num " .. i] = Btn{ Legend = tostring(i), FontSize = 13, Color = A.c, OffColor = C.card,
+          StrokeWidth = 1, CornerRadius = s/2, Position = {cx, r.y}, Size = {s, s} }
+        if i > 1 then
+          local p = items[i-1]
+          local xa, xb = p.x + p.w/2 + s/2, r.x + r.w/2 - s/2
+          layout["Mark " .. i] = Btn{ Legend = "", IsReadOnly = true, Color = A.c, OffColor = C.border,
+            CornerRadius = 1, Position = {xa, r.y + s/2 - 1}, Size = {xb - xa, 3} }
+        end
+      end
+    end
+  end
+
+  ---------------- INNEHÅLLSKORT ----------------
+  local y0     = selY + selH + 16
+  local hourH  = 136
+  local hourY  = H - M - hourH
+  local cardH  = hourY - 16 - y0
+  local leftW  = math.floor((W - 2*M - 16) * 0.52)
+  local rightX = M + leftW + 16
+  local rightW = W - M - rightX
+
+  -- Nu-läge
+  Card(M, y0, leftW, cardH)
+  Txt("CityNow",   M + 24, y0 + 18, leftW - 48, 24, 15, C.muted, "Left", true)
+  Txt("IconNow",   M + 16, y0 + 50, 130, 120, 80, A.c, "Center")
+  Txt("TempNow",   M + 150, y0 + 50, 250, 120, 84, C.text, "Left", true)
+  Txt("Condition", M + 400, y0 + 78, leftW - 420, 36, 24, C.text, "Left", true)
+  Txt("FeelsLike", M + 400, y0 + 116, leftW - 420, 26, 15, C.muted)
+
+  -- Detaljrutor
+  local statLbl = SV and { "Vind", "Luftfuktighet", "Sikt", "UV-index" }
+                     or  { "Wind", "Humidity", "Visibility", "UV index" }
+  local tn  = P.tiles
+  local tW  = math.floor((leftW - 48 - (tn-1)*12) / tn)
+  local tH  = math.min(110, cardH - 200)
+  local tY  = y0 + cardH - 24 - tH
+  for i = 1, tn do
+    local tx = M + 24 + (i-1)*(tW + 12)
+    Card(tx, tY, tW, tH, C.off, (RAD == 0) and 0 or 12)
+    Label(statLbl[i], tx + 14, tY + 12, tW - 28, 22, 13, C.muted)
+    Txt("Stat " .. i, tx + 14, tY + 38, tW - 28, 44, 22, C.text, "Left", true)
+  end
+
+  -- Prognos per dag
+  Card(rightX, y0, rightW, cardH)
+  Label((SV and (P.days .. "-dagarsprognos") or (P.days .. "-day forecast")):upper(),
+    rightX + 24, y0 + 18, rightW - 48, 24, 13, C.muted, "Left", true)
+  local rowTop = y0 + 56
+  local rowH   = math.floor((cardH - 56 - 16) / P.days)
+  for i = 1, P.days do
+    local ry = rowTop + (i-1)*rowH
+    local cy = ry + rowH/2 - 20
+    if i > 1 then
+      table.insert(graphics, { Type = "GroupBox", Fill = C.border, StrokeWidth = 0,
+        Position = {rightX + 24, ry}, Size = {rightW - 48, 1} })
+    end
+    Txt("DayName " .. i, rightX + 24, cy, 160, 40, 19, C.text, "Left", true)
+    Txt("DayIcon " .. i, rightX + math.floor(rightW*0.42), cy, 60, 40, 26, A.c, "Center")
+    Txt("DayHigh " .. i, rightX + rightW - 190, cy, 80, 40, 19, C.text, "Right", true)
+    Txt("DayLow "  .. i, rightX + rightW - 104, cy, 80, 40, 19, C.muted, "Right")
+  end
+
+  -- Timrad
+  Card(M, hourY, W - 2*M, hourH)
+  local slotW = math.floor((W - 2*M - 2*pad) / P.hours)
+  for i = 1, P.hours do
+    local sx = M + pad + (i-1)*slotW
+    if i == 1 then Card(sx + 4, hourY + 10, slotW - 8, hourH - 20, A.tint, (RAD == 0) and 0 or 14) end
+    Txt("HourLabel " .. i, sx, hourY + 16, slotW, 24, 13, C.muted, "Center", true)
+    Txt("HourIcon "  .. i, sx, hourY + 42, slotW, 44, 28, A.c, "Center")
+    Txt("HourTemp "  .. i, sx, hourY + 88, slotW, 30, 19, C.text, "Center", true)
+  end
+
+  ---------------- TANGENTBORD (popup, döljs/visas i runtime) ----------------
+  local KR   = (RAD == 0) and 0 or 10
+  local kPad, kGap, kH = 16, 8, 64
+  local kbH  = kPad + 56 + kGap + 4*kH + 3*kGap + kPad
+  local kbX, kbY, kbW = M, H - 16 - kbH, W - 2*M
+  local kW   = math.floor((kbW - 2*kPad - 10*kGap) / 11)
+
+  -- Bakgrundspanel som Toggle-knapp (kan döljas, till skillnad från grafik).
+  -- Namnet KbABg gör att den ritas först/underst bland tangentbordets knappar.
+  layout["KbABg"] = Btn{ ButtonStyle = "Toggle", ButtonVisualStyle = "Flat", Legend = "", IsReadOnly = true,
+    Color = C.card, OffColor = C.card, StrokeColor = C.border, StrokeWidth = 1, CornerRadius = RAD,
+    Position = {kbX, kbY}, Size = {kbW, kbH} }
+  layout["KbText"] = { Style = "Text", IsReadOnly = true, Font = FONT, FontSize = 22, FontStyle = "Bold",
+    Color = C.off, TextColor = C.text, StrokeWidth = 0, CornerRadius = KR, HTextAlign = "Left",
+    Position = {kbX + kPad, kbY + kPad}, Size = {kbW - 2*kPad - 2*(kW + kGap), 56} }
+  layout["KbClose"] = Btn{ ButtonStyle = "Toggle", ButtonVisualStyle = "Flat", Legend = SV and "Stäng" or "Close", FontSize = 16,
+    Color = C.border, OffColor = C.off, CornerRadius = KR,
+    Position = {kbX + kbW - kPad - 2*kW - kGap, kbY + kPad}, Size = {2*kW + kGap, 56} }
+
+  local ky = kbY + kPad + 56 + kGap
+  local idx = 0
+  for r, row in ipairs(KEY_ROWS) do
+    local rowW = #row * kW + (#row - 1) * kGap
+    if r == 3 then rowW = rowW + kGap + 2*kW end      -- plats för backsteg
+    local kx = kbX + math.floor((kbW - rowW) / 2)
+    for _, k in ipairs(row) do
+      idx = idx + 1
+      layout["KbKey " .. idx] = Btn{ ButtonStyle = "Toggle", ButtonVisualStyle = "Flat", Legend = k, FontSize = 22,
+        Color = A.tint, OffColor = C.off, CornerRadius = KR,
+        Position = {kx, ky}, Size = {kW, kH} }
+      kx = kx + kW + kGap
+    end
+    if r == 3 then
+      layout["KbBack"] = Btn{ ButtonStyle = "Toggle", ButtonVisualStyle = "Flat", Legend = "⌫", FontSize = 22,
+        Color = C.border, OffColor = C.off, CornerRadius = KR,
+        Position = {kx, ky}, Size = {2*kW, kH} }
+    end
+    ky = ky + kH + kGap
+  end
+
+  -- Nedersta raden: Rensa | Mellanslag | Sök
+  local bx = kbX + kPad
+  local fullW = kbW - 2*kPad
+  layout["KbClear"] = Btn{ ButtonStyle = "Toggle", ButtonVisualStyle = "Flat", Legend = SV and "Rensa" or "Clear", FontSize = 16,
+    Color = C.border, OffColor = C.off, CornerRadius = KR,
+    Position = {bx, ky}, Size = {2*kW + kGap, kH} }
+  layout["KbSpace"] = Btn{ ButtonStyle = "Toggle", ButtonVisualStyle = "Flat", Legend = "", FontSize = 16,
+    Color = A.tint, OffColor = C.off, CornerRadius = KR,
+    Position = {bx + 2*kW + 2*kGap, ky}, Size = {fullW - 5*kW - 4*kGap, kH} }
+  layout["KbOK"] = Btn{ ButtonStyle = "Toggle", ButtonVisualStyle = "Flat", Legend = SV and "Sök" or "Search", FontSize = 18,
+    FontStyle = "Bold", Color = A.tint, OffColor = A.c, TextColor = {255,255,255}, CornerRadius = KR,
+    Position = {bx + fullW - 3*kW - 2*kGap, ky}, Size = {3*kW + 2*kGap, kH} }
+
+  return layout, graphics
+end
+
+------------------------------------------------------------------------
+-- RUNTIME
+------------------------------------------------------------------------
+if Controls then
+  local rapidjson = require("rapidjson")
+
+  local NCITIES  = Properties["Antal städer"].Value
+  local IMPERIAL = Properties["Units"].Value == "Imperial"
+  local SV       = Properties["Language"].Value == "Svenska"
+  local INTERVAL = Properties["Update Interval (min)"].Value * 60
+  local PANEL    = PANELS[Properties["Panel Model"].Value]
+  local STYLE    = Properties["Stil"].Value
+
+  local DAYS_SV = { "Sön", "Mån", "Tis", "Ons", "Tor", "Fre", "Lör" }
+  local DAYS_EN = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" }
+
+  local cache  = {}   -- [i] = { lat, lon, data, name }
+  local active = 1
+
+  local function num(v) return type(v) == "number" and v or nil end
+  local function fmt(v, suffix) v = num(v); return v and (math.floor(v + 0.5) .. (suffix or "")) or "–" end
+
+  -- WMO-väderkod -> text
+  local function CodeText(c)
+    c = num(c) or -1
+    local t
+    if c == 0 then t = { "Klart", "Clear" }
+    elseif c <= 2 then t = { "Halvklart", "Partly cloudy" }
+    elseif c == 3 then t = { "Mulet", "Overcast" }
+    elseif c == 45 or c == 48 then t = { "Dimma", "Fog" }
+    elseif c >= 51 and c <= 57 then t = { "Duggregn", "Drizzle" }
+    elseif (c >= 61 and c <= 67) or (c >= 80 and c <= 82) then t = { "Regnigt", "Rainy" }
+    elseif (c >= 71 and c <= 77) or c == 85 or c == 86 then t = { "Snö", "Snow" }
+    elseif c >= 95 then t = { "Åska", "Thunderstorm" }
+    else t = { "–", "–" } end
+    return SV and t[1] or t[2]
+  end
+
+  -- WMO-väderkod -> symbol (isDay = 0 ger månsymbol vid klart väder)
+  local function CodeIcon(c, isDay)
+    c = num(c) or -1
+    local night = (num(isDay) == 0)
+    if c == 0 then return night and "☾" or "☀"
+    elseif c <= 2 then return night and "☾" or "⛅"
+    elseif c == 3 then return "☁"
+    elseif c == 45 or c == 48 then return "≋"
+    elseif (c >= 51 and c <= 67) or (c >= 80 and c <= 82) then return "☂"
+    elseif (c >= 71 and c <= 77) or c == 85 or c == 86 then return "❄"
+    elseif c >= 95 then return "⚡"
+    end
+    return ""
+  end
+
+  local function DayName(dateStr, i)
+    if i == 1 then return SV and "Idag" or "Today" end
+    local y, m, d = dateStr:match("(%d+)-(%d+)-(%d+)")
+    if not y then return "–" end
+    local wd = os.date("*t", os.time({ year = y, month = m, day = d, hour = 12 })).wday
+    return SV and DAYS_SV[wd] or DAYS_EN[wd]
+  end
+
+  local function SetStatus(s) Controls.Status.String = s end
+
+  -- Rita den aktiva stadens data
+  local function Render()
+    for i = 1, NCITIES do
+      local on = (i == active)
+      local upTo = (i <= active)
+      Controls.CitySelect[i].Boolean = on
+      Controls.CitySelect[i].Legend  = (SplitCity(Controls.CityName[i].String))
+      -- Markeringar: Progress/Steps fyller upp till vald stad, övriga visar bara vald
+      Controls.Mark[i].Boolean = (STYLE == "Progress" or STYLE == "Steps") and upTo or on
+      Controls.Num[i].Boolean  = (STYLE == "Steps") and upTo or on
+    end
+    local cityName = (SplitCity(Controls.CityName[active].String))
+    Controls.CityCurrent.String = cityName
+    Controls.CityNow.String     = cityName:upper()
+    local c = cache[active]
+    if not (c and c.data) then return end
+    local d = c.data
+    local cur, daily, hourly = d.current or {}, d.daily or {}, d.hourly or {}
+    local deg = "°"
+
+    Controls.TempNow.String   = fmt(cur.temperature_2m, IMPERIAL and "°F" or "°C")
+    Controls.Condition.String = CodeText(cur.weather_code)
+    Controls.IconNow.String   = CodeIcon(cur.weather_code, cur.is_day)
+    Controls.FeelsLike.String = (SV and "Känns som " or "Feels like ") .. fmt(cur.apparent_temperature, deg)
+
+    local vis = num(cur.visibility)
+    local stats = {
+      fmt(cur.wind_speed_10m, IMPERIAL and " mph" or " km/h"),
+      fmt(cur.relative_humidity_2m, " %"),
+      vis and (IMPERIAL and fmt(vis / 1609, " mi") or fmt(vis / 1000, " km")) or "–",
+      "UV " .. fmt(cur.uv_index),
+    }
+    for i = 1, 4 do Controls.Stat[i].String = stats[i] end
+
+    for i = 1, 5 do
+      local shown = i <= PANEL.days and daily.time and daily.time[i]
+      Controls.DayName[i].String = shown and DayName(daily.time[i], i) or ""
+      Controls.DayHigh[i].String = shown and fmt(daily.temperature_2m_max[i], deg) or ""
+      Controls.DayLow[i].String  = shown and fmt(daily.temperature_2m_min[i], deg) or ""
+      Controls.DayIcon[i].String = shown and CodeIcon(daily.weather_code and daily.weather_code[i], 1) or ""
+    end
+
+    -- Hitta nuvarande timme i hourly-listan ("2026-09-30T17")
+    local start = 1
+    local nowKey = type(cur.time) == "string" and cur.time:sub(1, 13) or ""
+    if hourly.time then
+      for i, t in ipairs(hourly.time) do
+        if t:sub(1, 13) == nowKey then start = i; break end
+      end
+    end
+    for i = 1, 7 do
+      local idx = start + i - 1
+      local ok = i <= PANEL.hours and hourly.time and hourly.time[idx]
+      Controls.HourLabel[i].String = ok and (i == 1 and (SV and "Nu" or "Now") or hourly.time[idx]:sub(12, 13)) or ""
+      Controls.HourTemp[i].String  = ok and fmt(hourly.temperature_2m[idx], deg) or ""
+      Controls.HourIcon[i].String  = ok and CodeIcon(hourly.weather_code and hourly.weather_code[idx],
+                                                     hourly.is_day and hourly.is_day[idx]) or ""
+    end
+  end
+
+  local function FetchForecast(i)
+    local c = cache[i]
+    if not (c and c.lat) then return end
+    local url = string.format(
+      "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f"
+      .. "&current=temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code,visibility,uv_index,is_day"
+      .. "&hourly=temperature_2m,weather_code,is_day"
+      .. "&daily=weather_code,temperature_2m_max,temperature_2m_min"
+      .. "&timezone=auto&forecast_days=5%s",
+      c.lat, c.lon, IMPERIAL and "&temperature_unit=fahrenheit&wind_speed_unit=mph" or "")
+    HttpClient.Download({ Url = url, Timeout = 15, EventHandler = function(_, code, body)
+      if code == 200 then
+        local ok, data = pcall(rapidjson.decode, body)
+        if ok and data then
+          c.data = data
+          if i == active then Render() end
+          SetStatus((SV and "Uppdaterad " or "Updated ") .. os.date("%H:%M"))
+          return
+        end
+      end
+      SetStatus((SV and "Fel vid hämtning (" or "Fetch error (") .. tostring(code) .. ")")
+    end })
+  end
+
+  -- Stadsnamn -> koordinater
+  local function Geocode(i)
+    local name, cc = SplitCity(Controls.CityName[i].String)
+    if name == "" then return end
+    cache[i] = { name = name }
+    -- Landskod (t.ex. "Paris, FR") skickas med så att rätt stad hittas
+    local url = "https://geocoding-api.open-meteo.com/v1/search?count=1&language="
+      .. (SV and "sv" or "en") .. "&name=" .. HttpClient.EncodeString(name)
+      .. (cc and ("&countryCode=" .. cc) or "")
+    HttpClient.Download({ Url = url, Timeout = 15, EventHandler = function(_, code, body)
+      if code ~= 200 then SetStatus("Geocoding: " .. tostring(code)); return end
+      local ok, data = pcall(rapidjson.decode, body)
+      local r = ok and data and data.results and data.results[1]
+      if not r then SetStatus((SV and "Hittar inte: " or "Not found: ") .. name); return end
+      cache[i].lat, cache[i].lon = r.latitude, r.longitude
+      FetchForecast(i)
+    end })
+  end
+
+  -- Händelser
+  for i = 1, NCITIES do
+    -- Properties styr städerna vid varje start
+    Controls.CityName[i].String = Properties["Stad " .. i].Value
+    Controls.CityName[i].EventHandler = function() Geocode(i); Render() end
+    Controls.CitySelect[i].EventHandler = function() active = i; Render() end
+  end
+
+  -- Bläddra mellan städer (Compact-stilen och externa pinnar)
+  Controls.Prev.EventHandler = function()
+    active = (active - 2) % NCITIES + 1; Render()
+  end
+  Controls.Next.EventHandler = function()
+    active = active % NCITIES + 1; Render()
+  end
+
+  -- Sökfältet byter namn på den aktiva staden
+  Controls.Search.EventHandler = function(ctl)
+    if ctl.String ~= "" then
+      Controls.CityName[active].String = ctl.String
+      ctl.String = ""
+      Geocode(active)
+      Render()
+    end
+  end
+
+  -- Eget tangentbord
+  local buf = ""
+  local PLACEHOLDER = SV and "Skriv en stad…" or "Type a city…"
+
+  -- Innehåll under tangentbordet döljs när det är öppet (text döljs/visas pålitligt)
+  local CONTENT = { "TempNow", "Condition", "FeelsLike", "IconNow", "CityNow" }
+  local CONTENT_ARR = { Stat = 4, DayName = 5, DayIcon = 5, DayHigh = 5, DayLow = 5,
+                        HourLabel = 7, HourIcon = 7, HourTemp = 7 }
+  local KB_CTLS = { "KbABg", "KbText", "KbBack", "KbSpace", "KbClear", "KbClose", "KbOK" }
+
+  local function SetInv(ctl, name, v)
+    local ok, err = pcall(function() ctl.IsInvisible = v end)
+    if not ok then print("IsInvisible misslyckades på " .. name .. ": " .. tostring(err)) end
+  end
+
+  local function KbShow(show)
+    for _, n in ipairs(CONTENT) do SetInv(Controls[n], n, show) end
+    for n, cnt in pairs(CONTENT_ARR) do
+      for i = 1, cnt do SetInv(Controls[n][i], n .. " " .. i, show) end
+    end
+    for _, n in ipairs(KB_CTLS) do SetInv(Controls[n], n, not show) end
+    for i = 1, NKEYS do
+      Controls.KbKey[i].Boolean = false
+      SetInv(Controls.KbKey[i], "KbKey " .. i, not show)
+    end
+    Controls.KeyboardOpen.Boolean = show
+  end
+  local function KbUpdate()
+    Controls.KbText.String     = "  " .. (buf ~= "" and buf or PLACEHOLDER)
+    Controls.SearchBtn.Legend  = "   " .. ((buf ~= "" and buf) or (SV and "Sök stad…" or "Search city…"))
+  end
+  local function KbAdd(chUp, chLo)
+    local upper = (buf == "" or buf:sub(-1) == " " or buf:sub(-1) == "-")
+    buf = buf .. (upper and chUp or chLo)
+    KbUpdate()
+  end
+
+  local kbOpen = false
+  local kbTimer = Timer.New()
+  local function KbSetOpen(open)
+    kbOpen = open
+    KbShow(open)
+    kbTimer:Stop()
+    if open then kbTimer:Start(45) end     -- stängs automatiskt efter 45 s utan tryck
+  end
+  kbTimer.EventHandler = function() KbSetOpen(false) end
+  local function Touch() if kbOpen then kbTimer:Stop(); kbTimer:Start(45) end end
+
+  -- Tangenter är Toggle-knappar (som i Soundtrack-pluginet): agera på nedtryck
+  local function OnPress(ctl, fn)
+    ctl.EventHandler = function(c)
+      if c.Boolean then
+        c.Boolean = false          -- Toggle används som tangent: släpp direkt
+        Touch(); fn()
+      end
+    end
+  end
+
+  for i = 1, NKEYS do
+    OnPress(Controls.KbKey[i], function() KbAdd(KEYS_UP[i], KEYS_LO[i]) end)
+  end
+  OnPress(Controls.KbSpace, function() if buf ~= "" then buf = buf .. " "; KbUpdate() end end)
+  -- Tar bort sista tecknet, UTF-8-säkert (Å/Ä/Ö är två byte)
+  OnPress(Controls.KbBack,  function() buf = buf:gsub("[%z\1-\127\194-\244][\128-\191]*$", ""); KbUpdate() end)
+  OnPress(Controls.KbClear, function() buf = ""; KbUpdate() end)
+  OnPress(Controls.KbClose, function() KbSetOpen(false) end)
+  OnPress(Controls.KbOK, function()
+    local q = buf:gsub("^%s+", ""):gsub("%s+$", "")
+    if q ~= "" then
+      Controls.CityName[active].String = q
+      Geocode(active)
+      Render()
+    end
+    buf = ""; KbUpdate(); KbSetOpen(false)
+  end)
+  -- Sökfältet växlar tangentbordet: tryck igen för att stänga
+  Controls.SearchBtn.EventHandler = function() KbUpdate(); KbSetOpen(not kbOpen) end
+  -- Pinnen kan också öppna/stänga utifrån
+  Controls.KeyboardOpen.EventHandler = function(c) if c.Boolean ~= kbOpen then KbSetOpen(c.Boolean) end end
+
+  KbShow(false)
+  KbUpdate()
+
+  -- Periodisk uppdatering av alla städer (från cache, inga nya geocode-anrop)
+  local timer = Timer.New()
+  timer.EventHandler = function()
+    for i = 1, NCITIES do FetchForecast(i) end
+  end
+
+  SetStatus(SV and "Hämtar väder…" or "Loading weather…")
+  for i = 1, NCITIES do Geocode(i) end
+  Render()
+  timer:Start(INTERVAL)
+end

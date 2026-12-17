@@ -1,0 +1,704 @@
+-- ============================================================================
+--  Genelec Smart IP Multi  –  Q-SYS plugin
+--  Multi-speaker control for Genelec Smart IP loudspeakers (44xx / 41xx)
+--  Named zones · group mute / level / blink / standby / wake / reboot
+--
+--  Author : Q-Core AV  –  "Innovativ AV-integration"
+--  API    : Genelec Smart IP public API v1, HTTP port 9000, Basic auth
+--           (default admin / admin). Max 4 simultaneous connections per
+--           speaker -> the plugin keeps ONE request in flight per speaker.
+-- ============================================================================
+
+PluginInfo = {
+  Name         = "Q-Core AV~Genelec Smart IP Multi",
+  Version      = "1.0.0",
+  BuildVersion = "1.0.0.1",
+  Id           = "qcoreav.genelec.smartip.multi",
+  Author       = "Q-Core AV",
+  Description  = "Control many Genelec Smart IP loudspeakers from one plugin, grouped in named zones with group commands.",
+  ShowDebug    = true,
+}
+
+local PageNames = { "Control", "Setup", "Info" }
+local LMIN, LMAX = -80, 0
+
+-- ---------------------------------------------------------------- palette --
+local C = {
+  bg      = { 24, 27, 32 },
+  panel   = { 36, 40, 47 },
+  panel2  = { 46, 51, 60 },
+  stroke  = { 64, 70, 80 },
+  text    = { 226, 231, 236 },
+  dim     = { 140, 148, 158 },
+  accent  = { 0, 170, 132 },
+  accentD = { 0, 90, 70 },
+  field   = { 18, 20, 24 },
+  mute    = { 214, 48, 48 },
+  muteOff = { 70, 30, 30 },
+  amber   = { 245, 166, 35 },
+  amberD  = { 80, 58, 20 },
+  blue    = { 58, 132, 214 },
+  blueD   = { 28, 50, 80 },
+  red     = { 150, 20, 20 },
+  redD    = { 60, 22, 22 },
+  ledOff  = { 60, 60, 60 },
+}
+
+function GetColor(props) return { 0, 170, 132 } end
+
+function GetPrettyName(props)
+  return "Genelec Smart IP Multi\n" .. props["Speakers"].Value .. " speakers / " .. props["Zones"].Value .. " zones"
+end
+
+function GetPages(props)
+  local pages = {}
+  for _, n in ipairs(PageNames) do table.insert(pages, { name = n }) end
+  return pages
+end
+
+function GetProperties(props)
+  return {
+    { Name = "Speakers",          Type = "integer", Min = 1, Max = 32,    Value = 4 },
+    { Name = "Zones",             Type = "integer", Min = 1, Max = 8,     Value = 2 },
+    { Name = "Poll Interval (s)", Type = "integer", Min = 2, Max = 60,    Value = 5 },
+    { Name = "Port",              Type = "integer", Min = 1, Max = 65535, Value = 9000 },
+    { Name = "Debug Print",       Type = "enum", Choices = { "None", "Tx/Rx" }, Value = "None" },
+  }
+end
+
+function RectifyProperties(props) return props end
+
+-- --------------------------------------------------------------- controls --
+function GetControls(props)
+  local S, Z = props["Speakers"].Value, props["Zones"].Value
+  local c = {}
+  local function add(t) t.Count = t.Count or 1; table.insert(c, t) end
+  local function btn(name, n, typ, pin) add { Name = name, ControlType = "Button", ButtonType = typ, Count = n, UserPin = pin ~= false, PinStyle = "Both" } end
+  local function txt(name, n) add { Name = name, ControlType = "Text", Count = n, UserPin = false } end
+  local function ind(name, n, it, pin) add { Name = name, ControlType = "Indicator", IndicatorType = it or "Text", Count = n, UserPin = pin == true, PinStyle = "Output" } end
+  local function lvl(name, n) add { Name = name, ControlType = "Knob", ControlUnit = "dB", Min = LMIN, Max = LMAX, Count = n, UserPin = true, PinStyle = "Both" } end
+
+  -- global
+  txt("Username", 1); txt("Password", 1)
+  ind("Status", 1, "Status", true)
+  ind("AllCount", 1); ind("AllLevelDisp", 1)
+  lvl("AllLevel", 1)
+  btn("AllMute", 1, "Toggle"); btn("AllBlink", 1, "Momentary")
+  btn("AllStandby", 1, "Momentary"); btn("AllWake", 1, "Momentary"); btn("AllReboot", 1, "Momentary")
+  btn("ImportZones", 1, "Momentary", false); btn("PollNow", 1, "Momentary", false)
+
+  -- zones
+  txt("ZoneName", Z)
+  ind("ZoneTitle", Z); ind("ZoneCount", Z); ind("ZoneLevelDisp", Z)
+  ind("ZoneOnline", Z, "Led", true)
+  lvl("ZoneLevel", Z)
+  btn("ZoneMute", Z, "Toggle"); btn("ZoneBlink", Z, "Momentary")
+  btn("ZoneStandby", Z, "Momentary"); btn("ZoneWake", Z, "Momentary"); btn("ZoneReboot", Z, "Momentary")
+
+  -- speakers
+  txt("SpkName", S); txt("SpkIP", S); txt("SpkZone", S)
+  ind("SpkOnline", S, "Led", true); ind("SpkStatus", S); ind("SpkLabel", S); ind("SpkZoneDisp", S)
+  ind("SpkPower", S); ind("SpkLevelDisp", S)
+  ind("SpkModel", S); ind("SpkHost", S); ind("SpkMAC", S); ind("SpkBarcode", S); ind("SpkFW", S)
+  ind("SpkGZone", S); ind("SpkTemp", S); ind("SpkUptime", S); ind("SpkPoE", S)
+  lvl("SpkLevel", S)
+  btn("SpkMute", S, "Toggle"); btn("SpkActive", S, "Toggle")
+  btn("SpkBlink", S, "Momentary"); btn("SpkReboot", S, "Momentary")
+  return c
+end
+
+-- ----------------------------------------------------------------- layout --
+function GetControlLayout(props)
+  local layout, graphics = {}, {}
+  local S, Z = props["Speakers"].Value, props["Zones"].Value
+  local page = PageNames[props["page_index"].Value]
+
+  local function nm(n, i, cnt) if cnt and cnt > 1 then return n .. " " .. i end return n end
+  local function box(x, y, w, h, fill, stroke, r)
+    table.insert(graphics, { Type = "GroupBox", Fill = fill, StrokeColor = stroke or fill, StrokeWidth = 1, CornerRadius = r or 8, Position = { x, y }, Size = { w, h } })
+  end
+  local function label(t, x, y, w, h, size, col, align, style)
+    table.insert(graphics, { Type = "Text", Text = t, Position = { x, y }, Size = { w, h }, FontSize = size or 11, Color = col or C.text,
+      HTextAlign = align or "Left", Font = "Roboto", FontStyle = style or "Regular" })
+  end
+  local function button(key, legend, x, y, w, h, on, off, pretty)
+    layout[key] = { PrettyName = pretty or key, Style = "Button", ButtonVisualStyle = "Flat", Legend = legend, Position = { x, y }, Size = { w, h },
+      Color = on, OffColor = off, UnlinkOffColor = true, TextColor = C.text, FontSize = 10, Font = "Roboto", FontStyle = "Bold", CornerRadius = 4, StrokeWidth = 0, Margin = 1 }
+  end
+  local function led(key, x, y, sz, pretty)
+    layout[key] = { PrettyName = pretty or key, Style = "Led", Position = { x, y }, Size = { sz, sz }, Color = C.accent, OffColor = C.ledOff, UnlinkOffColor = true, StrokeWidth = 0, Margin = 1 }
+  end
+  local function field(key, x, y, w, h, ro, pretty, bg, align, size, style)
+    layout[key] = { PrettyName = pretty or key, Style = style or "Text", Position = { x, y }, Size = { w, h }, Color = bg or C.field, TextColor = C.text,
+      FontSize = size or 10, Font = "Roboto", HTextAlign = align or "Left", CornerRadius = 3, StrokeWidth = 0, Margin = 1, IsReadOnly = ro or nil }
+  end
+  local function fader(key, x, y, w, h, pretty)
+    layout[key] = { PrettyName = pretty or key, Style = "Fader", Position = { x, y }, Size = { w, h }, Color = C.accent, StrokeWidth = 0 }
+  end
+  local function header(W, sub)
+    box(0, 0, W, 56, C.panel, C.panel, 0)
+    table.insert(graphics, { Type = "GroupBox", Fill = C.accent, StrokeWidth = 0, Position = { 0, 54 }, Size = { W, 2 }, CornerRadius = 0 })
+    label("GENELEC  SMART IP", 16, 8, 320, 24, 18, C.text, "Left", "Bold")
+    label(sub, 16, 32, 420, 16, 10, C.dim)
+    label("by Q-Core AV", W - 240, 32, 100, 16, 9, C.dim, "Right")
+    field("Status", W - 250, 10, 234, 20, true, "Status", nil, "Center")
+  end
+
+  if page == "Control" then
+    local SW, SG = 120, 8
+    local W = math.max(904, 20 + (Z + 1) * (SW + SG))
+    local listY = 66 + 320 + 14
+    local H = listY + 50 + S * 26 + 12
+    box(0, 0, W, H, C.bg, C.bg, 0)
+    header(W, "Multi-speaker control  ·  " .. S .. " speakers  ·  " .. Z .. " zones")
+
+    local function strip(x, isAll, z)
+      local y = 66
+      box(x, y, SW, 320, isAll and C.panel2 or C.panel, isAll and C.accent or C.stroke, 8)
+      local sfx = function(n) return isAll and ("All" .. n) or nm("Zone" .. n, z, Z) end
+      if isAll then
+        label("ALL SPEAKERS", x + 8, y + 8, SW - 16, 20, 12, C.accent, "Left", "Bold")
+      else
+        field(nm("ZoneTitle", z, Z), x + 6, y + 8, SW - 28, 20, true, "Zone " .. z .. "~Title", isAll and C.panel2 or C.panel, "Left", 12)
+        led(nm("ZoneOnline", z, Z), x + SW - 20, y + 12, 12, "Zone " .. z .. "~All Online")
+      end
+      field(isAll and "AllCount" or nm("ZoneCount", z, Z), x + 8, y + 30, SW - 16, 16, true, nil, isAll and C.panel2 or C.panel, "Left", 9)
+      local pn = isAll and "All~" or ("Zone " .. z .. "~")
+      fader(sfx("Level"), x + (SW - 36) // 2, y + 52, 36, 150, pn .. "Level")
+      field(sfx("LevelDisp"), x + 10, y + 206, SW - 20, 18, true, nil, C.field, "Center", 10)
+      button(sfx("Mute"), "MUTE", x + 8, y + 232, SW - 16, 24, C.mute, C.muteOff, pn .. "Mute")
+      local hw = (SW - 20) // 2
+      button(sfx("Blink"), "BLINK", x + 8, y + 260, hw, 24, C.amber, C.amberD, pn .. "Blink")
+      button(sfx("Reboot"), "REBOOT", x + 12 + hw, y + 260, hw, 24, C.red, C.redD, pn .. "Reboot")
+      button(sfx("Standby"), "STANDBY", x + 8, y + 288, hw, 24, C.blue, C.blueD, pn .. "Standby")
+      button(sfx("Wake"), "WAKE", x + 12 + hw, y + 288, hw, 24, C.accent, C.accentD, pn .. "Wake")
+    end
+    strip(10, true)
+    for z = 1, Z do strip(10 + z * (SW + SG), false, z) end
+
+    -- speaker list
+    box(10, listY, W - 20, H - listY - 8, C.panel, C.stroke, 8)
+    label("SPEAKERS", 22, listY + 6, 200, 18, 12, C.accent, "Left", "Bold")
+    local hy = listY + 28
+    local cols = { { "#", 36, 22 }, { "Name", 60, 150 }, { "Zone", 214, 120 }, { "Power", 338, 80 }, { "Level", 422, 170 }, { "dB", 596, 56 } }
+    for _, cc in ipairs(cols) do label(cc[1], cc[2], hy, cc[3], 14, 9, C.dim) end
+    for i = 1, S do
+      local y = listY + 48 + (i - 1) * 26
+      local p = "Speaker " .. i .. "~"
+      led(nm("SpkOnline", i, S), 18, y + 3, 14, p .. "Online")
+      label(tostring(i), 36, y, 22, 20, 10, C.dim)
+      field(nm("SpkLabel", i, S), 60, y, 150, 20, true, p .. "Label")
+      field(nm("SpkZoneDisp", i, S), 214, y, 120, 20, true, p .. "Zone Name")
+      field(nm("SpkPower", i, S), 338, y, 80, 20, true, p .. "Power State", nil, "Center")
+      fader(nm("SpkLevel", i, S), 422, y + 1, 170, 18, p .. "Level")
+      field(nm("SpkLevelDisp", i, S), 596, y, 56, 20, true, p .. "Level Text", nil, "Center")
+      button(nm("SpkMute", i, S), "MUTE", 656, y, 54, 20, C.mute, C.muteOff, p .. "Mute")
+      button(nm("SpkBlink", i, S), "BLINK", 714, y, 54, 20, C.amber, C.amberD, p .. "Blink")
+      button(nm("SpkActive", i, S), "ACTIVE", 772, y, 54, 20, C.accent, C.blueD, p .. "Active")
+      button(nm("SpkReboot", i, S), "REBOOT", 830, y, 54, 20, C.red, C.redD, p .. "Reboot")
+    end
+
+  elseif page == "Setup" then
+    local W = 904
+    local tY = 236
+    local H = tY + 44 + S * 26 + 12
+    box(0, 0, W, H, C.bg, C.bg, 0)
+    header(W, "Setup  ·  credentials, zones and speaker addresses")
+
+    box(10, 66, 300, 160, C.panel, C.stroke, 8)
+    label("CREDENTIALS (shared)", 22, 72, 260, 18, 12, C.accent, "Left", "Bold")
+    label("Username", 22, 98, 80, 20, 10, C.dim); field("Username", 104, 98, 190, 20)
+    label("Password", 22, 124, 80, 20, 10, C.dim); field("Password", 104, 124, 190, 20)
+    label("Blank = admin / admin", 104, 146, 190, 14, 8, C.dim)
+    button("ImportZones", "IMPORT ZONES FROM SPEAKERS", 22, 168, 272, 22, C.accent, C.accentD, "Import Zones")
+    button("PollNow", "POLL ALL NOW", 22, 196, 272, 22, C.accent, C.panel2, "Poll Now")
+
+    box(320, 66, W - 330, 160, C.panel, C.stroke, 8)
+    label("ZONE NAMES", 332, 72, 260, 18, 12, C.accent, "Left", "Bold")
+    for z = 1, Z do
+      local col = (z - 1) // 4
+      local row = (z - 1) % 4
+      local x = 332 + col * 282
+      local y = 98 + row * 30
+      label("Zone " .. z, x, y, 56, 20, 10, C.dim)
+      field(nm("ZoneName", z, Z), x + 58, y, 208, 20, false, "Zone " .. z .. "~Name")
+    end
+
+    box(10, tY, W - 20, H - tY - 8, C.panel, C.stroke, 8)
+    label("SPEAKERS", 22, tY + 6, 200, 18, 12, C.accent, "Left", "Bold")
+    local hy = tY + 26
+    for _, cc in ipairs({ { "#", 22, 22 }, { "Name", 64, 160 }, { "IP address / hostname", 228, 150 }, { "Zone", 382, 170 }, { "Status", 556, 320 } }) do
+      label(cc[1], cc[2], hy, cc[3], 14, 9, C.dim)
+    end
+    for i = 1, S do
+      local y = tY + 44 + (i - 1) * 26
+      local p = "Speaker " .. i .. "~"
+      label(tostring(i), 22, y, 22, 20, 10, C.dim)
+      field(nm("SpkName", i, S), 64, y, 160, 20, false, p .. "Name")
+      field(nm("SpkIP", i, S), 228, y, 150, 20, false, p .. "IP Address")
+      field(nm("SpkZone", i, S), 382, y, 170, 20, false, p .. "Zone", nil, "Left", 10, "ComboBox")
+      field(nm("SpkStatus", i, S), 556, y, W - 580, 20, true, p .. "Status")
+    end
+
+  elseif page == "Info" then
+    local cols = {
+      { "SpkModel", "Model", 70 }, { "SpkHost", "Hostname", 120 }, { "SpkMAC", "MAC", 124 }, { "SpkBarcode", "Barcode", 110 },
+      { "SpkFW", "Firmware", 170 }, { "SpkGZone", "Genelec zone", 120 }, { "SpkTemp", "CPU °C", 50 }, { "SpkUptime", "Uptime", 80 }, { "SpkPoE", "PoE W", 50 },
+    }
+    local W = 50
+    for _, cc in ipairs(cols) do W = W + cc[3] + 4 end
+    W = W + 20
+    local tY = 66
+    local H = tY + 44 + S * 26 + 12
+    box(0, 0, W, H, C.bg, C.bg, 0)
+    header(W, "Device information  ·  read from each speaker")
+    box(10, tY, W - 20, H - tY - 8, C.panel, C.stroke, 8)
+    label("DEVICE INFO", 22, tY + 6, 200, 18, 12, C.accent, "Left", "Bold")
+    local x0 = 50
+    local x = x0
+    for _, cc in ipairs(cols) do label(cc[2], x, tY + 26, cc[3], 14, 9, C.dim); x = x + cc[3] + 4 end
+    for i = 1, S do
+      local y = tY + 44 + (i - 1) * 26
+      label(tostring(i), 22, y, 22, 20, 10, C.dim)
+      x = x0
+      for _, cc in ipairs(cols) do
+        field(nm(cc[1], i, S), x, y, cc[3], 20, true, "Speaker " .. i .. "~" .. cc[2], nil, "Left", 9)
+        x = x + cc[3] + 4
+      end
+    end
+  end
+
+  return layout, graphics
+end
+
+-- ================================================================ RUNTIME ==
+if Controls then
+  local rj   = require("rapidjson")
+  local S    = Properties["Speakers"].Value
+  local Z    = Properties["Zones"].Value
+  local POLL = Properties["Poll Interval (s)"].Value
+  local PORT = Properties["Port"].Value
+  local DBG  = Properties["Debug Print"].Value ~= "None"
+
+  local function dbg(...) if DBG then print(...) end end
+  local function ctl(name, i)
+    local c = Controls[name]
+    if type(c) == "table" then local e = c[i or 1]; if e ~= nil then return e end end
+    return c
+  end
+  local function round1(v) return math.floor(v * 10 + 0.5) / 10 end
+  local function clampL(v) return math.max(LMIN, math.min(LMAX, v)) end
+  local function fmtDb(v) return string.format("%.1f dB", v) end
+  local function now() if Timer.Now then return Timer.Now() end return os.time() end
+
+  -- speaker state
+  local spk = {}
+  for i = 1, S do
+    spk[i] = { queue = {}, busy = false, online = false, fails = 0, zone = 1, info = false, polls = 0, holdUntil = 0, identMode = nil, authFail = false }
+  end
+
+  local function hasIP(i) return (ctl("SpkIP", i).String or ""):gsub("%s", "") ~= "" end
+  local function spkName(i)
+    local n = ctl("SpkName", i).String
+    if n == nil or n == "" then n = "Speaker " .. i end
+    return n
+  end
+
+  -- ------------------------------------------------------------- zones ----
+  local function zoneName(z)
+    if z < 1 or z > Z then return "Unassigned" end
+    local n = ctl("ZoneName", z).String
+    if n == nil or n == "" then n = "Zone " .. z end
+    return n
+  end
+  local function zoneLabel(z) return z .. " · " .. zoneName(z) end
+  local function parseZone(str) return tonumber((str or ""):match("^%s*(%d+)")) end
+
+  local updateGroups -- fwd
+
+  local function refreshZones()
+    local choices = { zoneLabel(0) }
+    for z = 1, Z do table.insert(choices, zoneLabel(z)); ctl("ZoneTitle", z).String = zoneName(z) end
+    for i = 1, S do
+      local c = ctl("SpkZone", i)
+      c.Choices = choices
+      c.String = zoneLabel(spk[i].zone)
+      ctl("SpkZoneDisp", i).String = spk[i].zone > 0 and zoneName(spk[i].zone) or "—"
+    end
+  end
+
+  local function members(z)
+    local t = {}
+    for i = 1, S do
+      if hasIP(i) and (z == nil or spk[i].zone == z) then t[#t + 1] = i end
+    end
+    return t
+  end
+
+  -- --------------------------------------------------------- transport ----
+  local function authHeader()
+    local u, p = ctl("Username").String, ctl("Password").String
+    if u == nil or u == "" then u = "admin" end
+    if p == nil or p == "" then p = "admin" end
+    return "Basic " .. Crypto.Base64Encode(u .. ":" .. p)
+  end
+
+  local function baseUrl(i)
+    local ip = (ctl("SpkIP", i).String or ""):gsub("%s", "")
+    if ip == "" then return nil end
+    if not ip:find(":") then ip = ip .. ":" .. PORT end
+    return "http://" .. ip .. "/public/v1/"
+  end
+
+  local function setStatus(i, str) ctl("SpkStatus", i).String = str end
+
+  local function setOnline(i, on)
+    local s = spk[i]
+    if s.online ~= on then
+      s.online = on
+      ctl("SpkOnline", i).Boolean = on
+      if not on then s.info = false; ctl("SpkPower", i).String = "Offline" end
+      updateGroups()
+    end
+  end
+
+  local process -- fwd
+  local function enqueue(i, job)
+    local s = spk[i]
+    if not hasIP(i) then return end
+    if job.key then
+      for k, j in ipairs(s.queue) do
+        if j.key == job.key then s.queue[k] = job; process(i); return end
+      end
+    end
+    if #s.queue >= 30 then table.remove(s.queue, 1) end
+    table.insert(s.queue, job)
+    process(i)
+  end
+
+  process = function(i)
+    local s = spk[i]
+    if s.busy then return end
+    local job = table.remove(s.queue, 1)
+    if not job then return end
+    local url = baseUrl(i)
+    if not url then s.queue = {}; return end
+    s.busy = true
+    local headers = { ["Authorization"] = authHeader(), ["Content-Type"] = "application/json", ["Accept"] = "application/json" }
+    dbg("TX [" .. i .. "] " .. job.method .. " " .. job.path .. (job.body and (" " .. job.body) or ""))
+
+    local function handler(tbl, code, data, err)
+      s.busy = false
+      dbg("RX [" .. i .. "] " .. tostring(code) .. " " .. tostring(data or err))
+      if code == 200 then
+        s.fails = 0; s.authFail = false
+        setOnline(i, true)
+        setStatus(i, "OK")
+        if job.cb then
+          local obj = nil
+          if data and data ~= "" then local ok, o = pcall(rj.decode, data); if ok then obj = o end end
+          local ok, e = pcall(job.cb, obj or {})
+          if not ok then print("Callback error [" .. i .. "]: " .. tostring(e)) end
+        end
+      elseif code == 401 or code == 403 then
+        s.authFail = true
+        setOnline(i, true)
+        setStatus(i, "Authentication failed (" .. code .. ") – check username/password")
+      elseif code and code > 0 then
+        setOnline(i, true)
+        if job.fail then job.fail(code) else setStatus(i, "HTTP " .. code .. " on " .. job.path) end
+      else
+        s.fails = s.fails + 1
+        setStatus(i, "No response" .. (err and (" – " .. tostring(err)) or ""))
+        if s.fails >= 2 then setOnline(i, false) end
+      end
+      process(i)
+    end
+
+    if job.method == "GET" then
+      HttpClient.Download { Url = url .. job.path, Headers = headers, Timeout = 4, EventHandler = handler }
+    else
+      HttpClient.Upload { Url = url .. job.path, Method = "PUT", Data = job.body or "{}", Headers = headers, Timeout = 4, EventHandler = handler }
+    end
+  end
+
+  local function put(i, path, tbl, key, cb) enqueue(i, { method = "PUT", path = path, body = rj.encode(tbl), key = key, cb = cb }) end
+  local function get(i, path, key, cb) enqueue(i, { method = "GET", path = path, key = key, cb = cb }) end
+
+  -- ------------------------------------------------------------- polls ----
+  local PWR = { ACTIVE = "Active", STANDBY = "Standby", ISS_SLEEP = "Sleep (ISS)", PWR_FAIL = "PoE fail", BOOT = "Booting", AOIPBOOT = "Booting" }
+
+  local function fmtUptime(sec)
+    sec = tonumber(sec)
+    if not sec then return "" end
+    local d = sec // 86400; sec = sec % 86400
+    local h = sec // 3600; sec = sec % 3600
+    local m = sec // 60
+    return string.format("%dd %02d:%02d", d, h, m)
+  end
+
+  local function pollVolume(i)
+    get(i, "audio/volume", "pollvol", function(o)
+      if now() < spk[i].holdUntil then return end
+      if o.level then
+        local v = tonumber(o.level)
+        ctl("SpkLevel", i).Value = clampL(v)
+        ctl("SpkLevelDisp", i).String = fmtDb(v)
+      end
+      if o.mute ~= nil then ctl("SpkMute", i).Boolean = o.mute == true end
+      updateGroups()
+    end)
+  end
+
+  local function pollInfo(i)
+    get(i, "device/info", "info", function(o)
+      ctl("SpkModel", i).String = tostring(o.model or "")
+      ctl("SpkFW", i).String = tostring(o.fwId or "")
+    end)
+    get(i, "device/id", "id", function(o)
+      ctl("SpkMAC", i).String = tostring(o.mac or "")
+      ctl("SpkBarcode", i).String = tostring(o.barcode or "")
+      if (ctl("SpkModel", i).String or "") == "" and o.model then ctl("SpkModel", i).String = tostring(o.model) end
+    end)
+    get(i, "network/ipv4", "ipv4", function(o) ctl("SpkHost", i).String = tostring(o.hostname or "") end)
+    get(i, "network/zone", "gzone", function(o)
+      spk[i].gzone = tonumber(o.zone)
+      spk[i].gzoneName = tostring(o.name or "")
+      ctl("SpkGZone", i).String = (o.zone and (tostring(o.zone) .. " · ") or "") .. spk[i].gzoneName
+    end)
+    spk[i].info = true
+  end
+
+  local function pollSpeaker(i)
+    local s = spk[i]
+    if not hasIP(i) then return end
+    s.polls = s.polls + 1
+    get(i, "device/pwr", "pollpwr", function(o)
+      local st = tostring(o.state or "")
+      ctl("SpkPower", i).String = PWR[st] or st
+      ctl("SpkActive", i).Boolean = (st == "ACTIVE")
+      if o.poeAllocatedPwr then ctl("SpkPoE", i).String = tostring(o.poeAllocatedPwr) end
+      if not s.info then pollInfo(i) end
+      if st == "ACTIVE" then pollVolume(i) end
+    end)
+    if s.online and (s.polls % 6 == 1) then
+      get(i, "events", "events", function(o)
+        if o.cpuT then ctl("SpkTemp", i).String = tostring(o.cpuT) end
+        if o.uptime then ctl("SpkUptime", i).String = fmtUptime(o.uptime) end
+      end)
+    end
+  end
+
+  local function pollAll()
+    for i = 1, S do Timer.CallAfter(function() pollSpeaker(i) end, (i - 1) * 0.05) end
+  end
+
+  -- ---------------------------------------------------------- actions ----
+  local function setLevel(i, v)
+    v = clampL(v)
+    spk[i].holdUntil = now() + 2
+    ctl("SpkLevel", i).Value = v
+    ctl("SpkLevelDisp", i).String = fmtDb(v)
+    put(i, "audio/volume", { level = round1(v) }, "level")
+  end
+
+  local function setMute(i, b)
+    spk[i].holdUntil = now() + 2
+    ctl("SpkMute", i).Boolean = b
+    put(i, "audio/volume", { mute = b }, "mute")
+  end
+
+  local function setPower(i, state)
+    put(i, "device/pwr", { state = state }, "pwr", function()
+      if state == "BOOT" then
+        ctl("SpkPower", i).String = "Rebooting…"
+        spk[i].info = false
+        Timer.CallAfter(function() pollSpeaker(i) end, 25)
+      else
+        Timer.CallAfter(function() pollSpeaker(i) end, 1.5)
+      end
+    end)
+    if state ~= "BOOT" then ctl("SpkActive", i).Boolean = (state == "ACTIVE") end
+  end
+
+  -- Blink: try the identify endpoint; if the speaker does not support it,
+  -- flash the front LED via device/led and restore the original intensity.
+  local function ledFlash(i)
+    get(i, "device/led", "ledget", function(o)
+      local orig = tonumber(o.ledIntensity) or 50
+      local n = 0
+      local function step()
+        n = n + 1
+        if n > 12 then put(i, "device/led", { ledIntensity = orig }, "led"); return end
+        put(i, "device/led", { ledIntensity = (n % 2 == 1) and 0 or 100 }, "led")
+        Timer.CallAfter(step, 0.4)
+      end
+      step()
+    end)
+  end
+
+  local function blink(i)
+    local s = spk[i]
+    if s.identMode == "led" then ledFlash(i); return end
+    enqueue(i, { method = "PUT", path = "device/identify", body = "{}", key = "ident",
+      cb = function() s.identMode = "api" end,
+      fail = function() s.identMode = "led"; ledFlash(i) end })
+  end
+
+  -- two-press confirmation for reboot buttons
+  local armed = {}
+  local function confirm(key, c, legend, action)
+    if armed[key] then
+      armed[key] = nil
+      c.Legend = legend
+      action()
+    else
+      armed[key] = true
+      c.Legend = "SURE?"
+      Timer.CallAfter(function()
+        if armed[key] then armed[key] = nil; c.Legend = legend end
+      end, 3)
+    end
+  end
+
+  local function forList(list, f) for _, i in ipairs(list) do f(i) end end
+
+  -- ----------------------------------------------------- aggregation ----
+  updateGroups = function()
+    local function agg(list)
+      local n, on, m = #list, 0, 0
+      for _, i in ipairs(list) do
+        if spk[i].online then on = on + 1 end
+        if ctl("SpkMute", i).Boolean then m = m + 1 end
+      end
+      return n, on, m
+    end
+    local n, on, m = agg(members(nil))
+    ctl("AllCount").String = on .. " / " .. n .. " online"
+    ctl("AllMute").Boolean = (n > 0 and m == n)
+    local st = ctl("Status")
+    if n == 0 then st.Value = 3; st.String = "No speakers configured"
+    elseif on == n then st.Value = 0; st.String = "OK · " .. on .. " speakers online"
+    elseif on == 0 then st.Value = 2; st.String = "All speakers offline"
+    else st.Value = 1; st.String = (n - on) .. " of " .. n .. " offline" end
+
+    for z = 1, Z do
+      local zn, zon, zm = agg(members(z))
+      ctl("ZoneCount", z).String = zon .. " / " .. zn .. " online"
+      ctl("ZoneOnline", z).Boolean = (zn > 0 and zon == zn)
+      ctl("ZoneMute", z).Boolean = (zn > 0 and zm == zn)
+    end
+  end
+
+  local function refreshLabels()
+    for i = 1, S do
+      local ip = (ctl("SpkIP", i).String or ""):gsub("%s", "")
+      ctl("SpkLabel", i).String = spkName(i)
+      if ip == "" then setStatus(i, "No IP address"); ctl("SpkPower", i).String = "—" end
+    end
+  end
+
+  -- ------------------------------------------------------ handlers ----
+  -- master
+  ctl("AllLevel").EventHandler = function(c)
+    ctl("AllLevelDisp").String = fmtDb(c.Value)
+    forList(members(nil), function(i) setLevel(i, c.Value) end)
+  end
+  ctl("AllMute").EventHandler = function(c)
+    forList(members(nil), function(i) setMute(i, c.Boolean) end)
+    updateGroups()
+  end
+  ctl("AllBlink").EventHandler = function(c) if c.Boolean then forList(members(nil), blink) end end
+  ctl("AllStandby").EventHandler = function(c) if c.Boolean then forList(members(nil), function(i) setPower(i, "STANDBY") end) end end
+  ctl("AllWake").EventHandler = function(c) if c.Boolean then forList(members(nil), function(i) setPower(i, "ACTIVE") end) end end
+  ctl("AllReboot").EventHandler = function(c)
+    if c.Boolean then confirm("all", c, "REBOOT", function() forList(members(nil), function(i) setPower(i, "BOOT") end) end) end
+  end
+  ctl("PollNow").EventHandler = function(c) if c.Boolean then for i = 1, S do spk[i].info = false end; pollAll() end end
+  ctl("ImportZones").EventHandler = function(c)
+    if not c.Boolean then return end
+    local n = 0
+    for i = 1, S do
+      local gz = spk[i].gzone
+      if gz and gz >= 1 and gz <= Z then
+        if spk[i].gzoneName ~= "" then ctl("ZoneName", gz).String = spk[i].gzoneName end
+        spk[i].zone = gz
+        n = n + 1
+      end
+    end
+    refreshZones(); updateGroups()
+    print("Imported Genelec zones for " .. n .. " speaker(s)")
+  end
+  ctl("Username").EventHandler = function() for i = 1, S do spk[i].info = false end; pollAll() end
+  ctl("Password").EventHandler = ctl("Username").EventHandler
+
+  -- zones
+  for z = 1, Z do
+    ctl("ZoneName", z).EventHandler = function() refreshZones() end
+    ctl("ZoneLevel", z).EventHandler = function(c)
+      ctl("ZoneLevelDisp", z).String = fmtDb(c.Value)
+      forList(members(z), function(i) setLevel(i, c.Value) end)
+    end
+    ctl("ZoneMute", z).EventHandler = function(c)
+      forList(members(z), function(i) setMute(i, c.Boolean) end)
+      updateGroups()
+    end
+    ctl("ZoneBlink", z).EventHandler = function(c) if c.Boolean then forList(members(z), blink) end end
+    ctl("ZoneStandby", z).EventHandler = function(c) if c.Boolean then forList(members(z), function(i) setPower(i, "STANDBY") end) end end
+    ctl("ZoneWake", z).EventHandler = function(c) if c.Boolean then forList(members(z), function(i) setPower(i, "ACTIVE") end) end end
+    ctl("ZoneReboot", z).EventHandler = function(c)
+      if c.Boolean then confirm("z" .. z, c, "REBOOT", function() forList(members(z), function(i) setPower(i, "BOOT") end) end) end
+    end
+  end
+
+  -- speakers
+  for i = 1, S do
+    ctl("SpkLevel", i).EventHandler = function(c) setLevel(i, c.Value) end
+    ctl("SpkMute", i).EventHandler = function(c) setMute(i, c.Boolean); updateGroups() end
+    ctl("SpkBlink", i).EventHandler = function(c) if c.Boolean then blink(i) end end
+    ctl("SpkActive", i).EventHandler = function(c) setPower(i, c.Boolean and "ACTIVE" or "STANDBY") end
+    ctl("SpkReboot", i).EventHandler = function(c)
+      if c.Boolean then confirm("s" .. i, c, "REBOOT", function() setPower(i, "BOOT") end) end
+    end
+    ctl("SpkName", i).EventHandler = function() refreshLabels() end
+    ctl("SpkIP", i).EventHandler = function()
+      local s = spk[i]
+      s.queue = {}; s.info = false; s.fails = 0; s.identMode = nil
+      setOnline(i, false)
+      for _, n in ipairs({ "SpkModel", "SpkHost", "SpkMAC", "SpkBarcode", "SpkFW", "SpkGZone", "SpkTemp", "SpkUptime", "SpkPoE" }) do ctl(n, i).String = "" end
+      refreshLabels(); updateGroups()
+      pollSpeaker(i)
+    end
+    ctl("SpkZone", i).EventHandler = function(c)
+      spk[i].zone = parseZone(c.String) or 0
+      refreshZones(); updateGroups()
+    end
+  end
+
+  -- ---------------------------------------------------------- startup ----
+  for z = 1, Z do
+    if (ctl("ZoneName", z).String or "") == "" then ctl("ZoneName", z).String = "Zone " .. z end
+    ctl("ZoneLevelDisp", z).String = fmtDb(ctl("ZoneLevel", z).Value)
+  end
+  ctl("AllLevelDisp").String = fmtDb(ctl("AllLevel").Value)
+  for i = 1, S do
+    local zs = ctl("SpkZone", i).String
+    spk[i].zone = parseZone(zs) or 1        -- new speakers default to zone 1
+    if spk[i].zone > Z then spk[i].zone = 0 end
+    ctl("SpkOnline", i).Boolean = false
+    ctl("SpkPower", i).String = "—"
+    ctl("SpkLevelDisp", i).String = fmtDb(ctl("SpkLevel", i).Value)
+    ctl("SpkReboot", i).Legend = "REBOOT"
+  end
+  ctl("AllReboot").Legend = "REBOOT"
+  for z = 1, Z do ctl("ZoneReboot", z).Legend = "REBOOT" end
+
+  refreshZones()
+  refreshLabels()
+  updateGroups()
+
+  local pollTimer = Timer.New()
+  pollTimer.EventHandler = pollAll
+  pollTimer:Start(POLL)
+  Timer.CallAfter(pollAll, 1)
+end
