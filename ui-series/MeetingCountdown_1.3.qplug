@@ -1,0 +1,741 @@
+-- MeetingCountdown.qplug
+-- By CC
+-- Meeting countdown in 8 graphic styles (same family as Pagination/Gain/Main Menu)
+-- Classic, Pills, Dots, Bordered, Track, Compact, Progress, Steps
+--
+-- TIME SOURCE:
+--   Manual  : Start/Pause, Reset and +N min on the panel (or via pins)
+--   External: wire Start Time / End Time from e.g. the M365 calendar plugin
+--             Format: "10:00", "10:00:00" or ISO "2026-09-24T10:00:00Z"
+--
+-- OUTPUTS:
+--   Remaining (sec), Remaining Text, Progress (%), Running, Warning, Critical, Ended
+-- v1.3 (2026-11): Q-Core AV standard – category Q-Core AV~, Author Q-Core AV, PrettyName Group~Name, 8 accent colors. Control names unchanged.
+
+PluginInfo = {
+  Name = "Q-Core AV~Meeting Countdown",
+  Version = "1.3",
+  BuildVersion = "1.3.0.0",
+  Id = "2a37dfb6-b5f5-4518-b9b1-e4e76ceab256",
+  Author = "Q-Core AV",
+  Description = "Meeting countdown with 8 graphic styles – Q-Core AV",
+  ShowDebug = true,
+}
+
+local StyleNames = { "Classic", "Pills", "Dots", "Bordered", "Track", "Compact", "Progress", "Steps" }
+
+local Accents = {
+  ["Purple"]   = { c = {124,58,237}, tint = {237,233,254} },
+  ["Pink"]     = { c = {219,39,119}, tint = {252,231,243} },
+  ["Blue"]     = { c = {37,99,235},  tint = {219,234,254} },
+  ["Green"]    = { c = {16,185,129}, tint = {209,250,229} },
+  ["Orange"]   = { c = {234,88,12},  tint = {255,237,213} },
+  ["Red"]      = { c = {220,38,38},  tint = {254,226,226} },
+  ["Teal"]     = { c = {8,145,178},  tint = {207,250,254} },
+  ["Graphite"] = { c = {55,65,81},   tint = {229,231,235} },
+}
+local C = {
+  card = {255,255,255}, off = {243,244,246}, border = {209,213,219},
+  text = {31,31,41}, muted = {140,145,160},
+  amber = {245,158,11}, red = {239,68,68},
+}
+local FONT = "Montserrat"
+
+local function Hex(c) return string.format("#%02X%02X%02X", c[1], c[2], c[3]) end
+
+------------------------------------------------------------------
+-- DESIGN TIME
+------------------------------------------------------------------
+function GetColor(props) return {124,58,237} end
+function GetPrettyName(props) return "Meeting Countdown (" .. props["Style"].Value .. ")" end
+function GetPages(props) return { { name = "Countdown" } } end
+
+function GetProperties()
+  return {
+    { Name = "Title", Type = "string", Value = "Current meeting" },
+    { Name = "Style", Type = "enum", Choices = StyleNames, Value = "Classic" },
+    { Name = "Accent color", Type = "enum", Choices = { "Purple", "Pink", "Blue", "Green", "Orange", "Red", "Teal", "Graphite" }, Value = "Purple" },
+    { Name = "Time source", Type = "enum", Choices = { "Manual", "External" }, Value = "Manual" },
+    { Name = "Meeting length (min)", Type = "integer", Min = 5, Max = 480, Value = 60 },
+    { Name = "Extension (min)", Type = "integer", Min = 1, Max = 60, Value = 5 },
+    { Name = "Number of segments", Type = "integer", Min = 4, Max = 12, Value = 6 },
+    { Name = "Warning (min left)", Type = "integer", Min = 1, Max = 60, Value = 10 },
+    { Name = "Critical (min left)", Type = "integer", Min = 1, Max = 30, Value = 5 },
+    { Name = "UTC offset external time (h)", Type = "integer", Min = -12, Max = 14, Value = 0 },
+    { Name = "Show buttons", Type = "boolean", Value = true },
+    { Name = "Width (px)", Type = "integer", Min = 500, Max = 1280, Value = 820 },
+  }
+end
+
+function RectifyProperties(props)
+  local manual = props["Time source"].Value == "Manual"
+  props["Meeting length (min)"].IsHidden = not manual
+  props["UTC offset external time (h)"].IsHidden = manual
+  return props
+end
+
+function GetControls(props)
+  local S = props["Number of segments"].Value
+  return {
+    -- Inputs
+    { Name = "StartTime", ControlType = "Text", Count = 1, UserPin = true, PinStyle = "Input" },
+    { Name = "EndTime",   ControlType = "Text", Count = 1, UserPin = true, PinStyle = "Input" },
+    { Name = "Subject",   ControlType = "Text", Count = 1, UserPin = true, PinStyle = "Input" },
+    { Name = "StartStop", ControlType = "Button", ButtonType = "Toggle", Count = 1, UserPin = true, PinStyle = "Both" },
+    { Name = "Reset",     ControlType = "Button", ButtonType = "Trigger", Count = 1, UserPin = true, PinStyle = "Input" },
+    { Name = "Extend",    ControlType = "Button", ButtonType = "Trigger", Count = 1, UserPin = true, PinStyle = "Input" },
+    -- Outputs
+    { Name = "Remaining",     ControlType = "Knob", ControlUnit = "Integer", Min = 0, Max = 86400, Count = 1, UserPin = true, PinStyle = "Output" },
+    { Name = "RemainingText", ControlType = "Indicator", IndicatorType = "Text", Count = 1, UserPin = true, PinStyle = "Output" },
+    { Name = "Progress",      ControlType = "Knob", ControlUnit = "Percent", Min = 0, Max = 100, Count = 1, UserPin = true, PinStyle = "Output" },
+    { Name = "Running",       ControlType = "Indicator", IndicatorType = "Led", Count = 1, UserPin = true, PinStyle = "Output" },
+    { Name = "Warning",       ControlType = "Indicator", IndicatorType = "Led", Count = 1, UserPin = true, PinStyle = "Output" },
+    { Name = "Critical",      ControlType = "Indicator", IndicatorType = "Led", Count = 1, UserPin = true, PinStyle = "Output" },
+    { Name = "Ended",         ControlType = "Indicator", IndicatorType = "Led", Count = 1, UserPin = true, PinStyle = "Output" },
+    -- Graphics
+    { Name = "StatusText", ControlType = "Indicator", IndicatorType = "Text", Count = 1 },
+    { Name = "StatusLed",  ControlType = "Indicator", IndicatorType = "Led", Count = 1 },
+    { Name = "Seg",  ControlType = "Button", ButtonType = "Toggle", Count = S },
+    { Name = "Mark", ControlType = "Button", ButtonType = "Toggle", Count = S },
+  }
+end
+
+local function Btn(t)
+  local d = { Style = "Button", ButtonStyle = "Toggle", StrokeWidth = 0, StrokeColor = C.border,
+              Font = FONT, FontSize = 13, TextColor = C.text, UnlinkOffColor = true }
+  for k, v in pairs(t) do d[k] = v end
+  return d
+end
+
+local function SegLabel(totalMin, S, i)
+  return tostring(math.floor(totalMin * (S - i + 1) / S + 0.5))
+end
+
+function GetControlLayout(props)
+  local style  = props["Style"].Value
+  local S      = props["Number of segments"].Value
+  local A      = Accents[props["Accent color"].Value] or Accents["Purple"]
+  local manual = props["Time source"].Value == "Manual"
+  local btns   = props["Show buttons"].Value
+  local total  = props["Meeting length (min)"].Value
+  local layout, graphics = {}, {}
+  local W = props["Width (px)"].Value
+  local H = btns and 180 or 132
+  local cy = 66
+  local vx0, vx1 = 260, W - 24
+  local AW = vx1 - vx0
+
+  table.insert(graphics, { Type = "GroupBox", Fill = C.card, StrokeColor = C.border, StrokeWidth = 1,
+    CornerRadius = 18, Position = {0,0}, Size = {W,H} })
+
+  ---------------- LEFT COLUMN ----------------
+  table.insert(graphics, { Type = "Text", Text = props["Title"].Value, Font = FONT, FontSize = 12,
+    Color = C.muted, HTextAlign = "Left", Position = {24, 12}, Size = {220, 18} })
+  layout["Subject"] = { Style = "Text", IsReadOnly = true, Color = C.card, TextColor = C.text,
+    StrokeWidth = 0, Font = FONT, FontSize = 15, FontStyle = "Bold", HTextAlign = "Left",
+    Position = {24, 30}, Size = {220, 24} }
+  layout["StatusLed"] = { Style = "Led", Color = A.c, OffColor = C.off, StrokeWidth = 0,
+    Position = {24, 70}, Size = {14, 14} }
+  layout["RemainingText"] = { Style = "Text", IsReadOnly = true, Color = C.card, TextColor = C.text,
+    StrokeWidth = 0, Font = FONT, FontSize = 32, FontStyle = "Bold", HTextAlign = "Left",
+    Position = {44, 56}, Size = {200, 42} }
+  layout["StatusText"] = { Style = "Text", IsReadOnly = true, Color = C.card, TextColor = C.muted,
+    StrokeWidth = 0, Font = FONT, FontSize = 12, HTextAlign = "Left",
+    Position = {24, 100}, Size = {230, 20} }
+
+  ---------------- VISUALIZATION ----------------
+  if style == "Classic" or style == "Pills" or style == "Bordered" then
+    local g = 8
+    local s = math.min(64, math.floor((AW - (S-1)*g) / S))
+    local x = vx1 - (S*s + (S-1)*g)
+    for i = 1, S do
+      local b = { Legend = SegLabel(total, S, i), IsReadOnly = true, Position = {x, cy - 22}, Size = {s, 44} }
+      if style == "Classic" then
+        b.Color, b.OffColor, b.CornerRadius = A.c, C.off, 10
+      elseif style == "Pills" then
+        b.Color, b.OffColor, b.CornerRadius, b.StrokeWidth = A.c, C.card, 22, 1
+      else
+        b.Color, b.OffColor, b.CornerRadius, b.StrokeWidth = A.tint, C.card, 0, 1
+      end
+      layout["Seg " .. i] = Btn(b)
+      x = x + s + g
+    end
+
+  elseif style == "Dots" then
+    local d, g = 16, 16
+    local x = vx1 - (S*d + (S-1)*g)
+    for i = 1, S do
+      layout["Seg " .. i] = Btn{ Legend = "", IsReadOnly = true, Color = A.c, OffColor = C.border,
+        CornerRadius = d/2, Position = {x, cy - d/2}, Size = {d, d} }
+      x = x + d + g
+    end
+
+  elseif style == "Track" then
+    local g = 10
+    local w = math.min(72, math.floor((AW - (S-1)*g) / S))
+    local tw = S*w + (S-1)*g
+    local x = vx1 - tw
+    table.insert(graphics, { Type = "GroupBox", Fill = C.border, StrokeWidth = 0,
+      Position = {x, cy + 15}, Size = {tw, 2} })
+    for i = 1, S do
+      layout["Seg " .. i] = Btn{ Legend = SegLabel(total, S, i), IsReadOnly = true,
+        Color = C.card, OffColor = C.card, FontSize = 14, Position = {x, cy - 20}, Size = {w, 30} }
+      layout["Mark " .. i] = Btn{ Legend = "", IsReadOnly = true, Color = A.c, OffColor = C.border,
+        CornerRadius = 3, Position = {x + 6, cy + 13}, Size = {w - 12, 6} }
+      x = x + w + g
+    end
+
+  elseif style == "Progress" then
+    local seg = math.floor(AW / S)
+    local x = vx1 - seg*S
+    for i = 1, S do
+      layout["Mark " .. i] = Btn{ Legend = "", IsReadOnly = true, Color = A.c, OffColor = C.off,
+        CornerRadius = 0, Position = {x + (i-1)*seg, cy - 7}, Size = {seg, 14} }
+    end
+    table.insert(graphics, { Type = "Text", Text = tostring(total) .. " min", Font = FONT, FontSize = 11,
+      Color = C.muted, HTextAlign = "Left", Position = {x, cy + 12}, Size = {80, 16} })
+    table.insert(graphics, { Type = "Text", Text = "0", Font = FONT, FontSize = 11,
+      Color = C.muted, HTextAlign = "Right", Position = {vx1 - 40, cy + 12}, Size = {40, 16} })
+
+  elseif style == "Steps" then
+    local s = 40
+    local c = math.min(40, math.floor((AW - S*s) / (S-1)))
+    local x = vx1 - (S*s + (S-1)*c)
+    for i = 1, S do
+      if i > 1 then
+        layout["Mark " .. i] = Btn{ Legend = "", IsReadOnly = true, Color = A.c, OffColor = C.border,
+          CornerRadius = 1, Position = {x, cy - 1}, Size = {c, 3} }
+        x = x + c
+      end
+      layout["Seg " .. i] = Btn{ Legend = SegLabel(total, S, i), IsReadOnly = true, FontSize = 12,
+        Color = A.c, OffColor = C.card, StrokeWidth = 1, CornerRadius = s/2,
+        Position = {x, cy - s/2}, Size = {s, s} }
+      x = x + s
+    end
+
+  elseif style == "Compact" then
+    -- Compact: large time in the right area instead of segments
+    layout["RemainingText"].Position = {vx0, cy - 30}
+    layout["RemainingText"].Size = {AW, 60}
+    layout["RemainingText"].FontSize = 48
+    layout["RemainingText"].HTextAlign = "Right"
+    layout["StatusLed"].Position = {24, 64}
+  end
+
+  ---------------- BUTTONS ----------------
+  if btns then
+    table.insert(graphics, { Type = "GroupBox", Fill = C.off, StrokeWidth = 0,
+      Position = {24, 128}, Size = {W - 48, 1} })
+    local x, y, bw, bh = 24, 136, 120, 36
+    if manual then
+      layout["StartStop"] = Btn{ Legend = "Start", Color = A.c, OffColor = C.off, CornerRadius = 10,
+        FontSize = 14, Position = {x, y}, Size = {bw, bh} }
+      x = x + bw + 10
+      layout["Reset"] = Btn{ ButtonStyle = "Trigger", Legend = "Reset", Color = C.border,
+        OffColor = C.off, CornerRadius = 10, FontSize = 14, Position = {x, y}, Size = {bw, bh} }
+      x = x + bw + 10
+    end
+    layout["Extend"] = Btn{ ButtonStyle = "Trigger", Legend = "+" .. props["Extension (min)"].Value .. " min",
+      Color = A.c, OffColor = A.tint, TextColor = A.c, CornerRadius = 10, FontSize = 14,
+      Position = {x, y}, Size = {bw, bh} }
+  end
+
+  return layout, graphics
+end
+
+------------------------------------------------------------------
+-- RUNTIME
+------------------------------------------------------------------
+
+------------------------------------------------------------------
+-- COLOR ENGINE + ACCENT IN
+-- When Lua sets .Color on a button, the color applies to both the on and off state.
+-- The engine therefore keeps track of both colors for every button whose color
+-- is changed at runtime and sets the right color every time the button changes state.
+------------------------------------------------------------------
+do
+  local BaseGetControls = GetControls
+  function GetControls(props)
+    local c = BaseGetControls(props)
+    if props["Accent color"] then
+      table.insert(c, { Name = "AccentIn", ControlType = "Text", Count = 1, UserPin = true, PinStyle = "Input" })
+    end
+    return c
+  end
+end
+
+Paint = { SetOn = function() end, Sync = function() end }
+
+if Controls then
+  local function hx(c) return string.format("#%02X%02X%02X", c[1], c[2], c[3]) end
+  local function rgb(s)
+    local r, g, b = tostring(s or ""):match("#?(%x%x)(%x%x)(%x%x)")
+    if r then return { tonumber(r, 16), tonumber(g, 16), tonumber(b, 16) } end
+  end
+
+  -- Colors from the layout (on/off) per control name
+  local map = {}
+  local ok, base = pcall(GetControlLayout, Properties)
+  if ok and type(base) == "table" then
+    for name, l in pairs(base) do
+      if (l.Style == "Button" or l.Style == "Led") and type(l.Color) == "table" then
+        map[name] = { on = hx(l.Color), off = hx(type(l.OffColor) == "table" and l.OffColor or l.Color) }
+      end
+    end
+  end
+
+  local function resolve(name)
+    local okR, ctl = pcall(function()
+      local b, n = name:match("^(.-) (%d+)$")
+      if b and Controls[b] ~= nil and type(Controls[b]) == "table" then return Controls[b][tonumber(n)] end
+      return Controls[name]
+    end)
+    if okR then return ctl end
+  end
+
+  local list, byName = {}, {}
+  local function apply(t)
+    local on = t.ctrl.Boolean and true or false
+    t.last = on
+    t.ctrl.Color = on and t.on or t.off
+  end
+
+  -- Set the on (and optionally off) color of a control. The engine handles it from then on.
+  Paint.SetOn = function(name, onHex, offHex)
+    local t = byName[name]
+    if not t then
+      local ctrl = resolve(name)
+      if not ctrl then return end
+      local m = map[name]
+      t = { ctrl = ctrl, on = m and m.on or onHex, off = m and m.off or offHex or onHex }
+      byName[name] = t
+      list[#list + 1] = t
+    end
+    if onHex then t.on = onHex end
+    if offHex then t.off = offHex end
+    apply(t)
+  end
+
+  -- Update the color right after Boolean changed (otherwise within 50 ms)
+  Paint.Sync = function(name)
+    local t = byName[name]
+    if t then apply(t) end
+  end
+
+  local watch = Timer.New()
+  watch.EventHandler = function()
+    for _, t in ipairs(list) do
+      if (t.ctrl.Boolean and true or false) ~= t.last then apply(t) end
+    end
+  end
+  watch:Start(0.05)
+
+  -- Accent In: changes the plugin accent color (e.g. from Design Center: AccentHex)
+  if Properties["Accent color"] and Controls.AccentIn then
+    local orig = Accents[Properties["Accent color"].Value]
+    local function tint(c)
+      return { math.floor(c[1] + (255 - c[1]) * 0.85), math.floor(c[2] + (255 - c[2]) * 0.85),
+               math.floor(c[3] + (255 - c[3]) * 0.85) }
+    end
+    local function onAccent(c)
+      local nc = rgb(c.String)
+      if not nc or not orig then return end
+      local oa, ot = hx(orig.c), hx(orig.tint)
+      local na, nt = hx(nc), hx(tint(nc))
+      local function sw(h) if h == oa then return na, true elseif h == ot then return nt, true end return h, false end
+      for name, m in pairs(map) do
+        local prefix = name:match("^(%S+)")
+        if not (AccentSkip and AccentSkip[prefix]) then
+          local on, c1 = sw(m.on)
+          local off, c2 = sw(m.off)
+          if c1 or c2 then Paint.SetOn(name, on, off) end
+        end
+      end
+      CurrentAccent = { c = nc, tint = tint(nc) }
+      if OnAccentChange then OnAccentChange(CurrentAccent) end
+    end
+    Controls.AccentIn.EventHandler = onAccent
+    -- The value survives a restart: apply it once the plugin has started
+    local boot = Timer.New()
+    boot.EventHandler = function(t) t:Stop(); if Controls.AccentIn.String ~= "" then onAccent(Controls.AccentIn) end end
+    boot:Start(0.3)
+  end
+end
+
+
+if Controls then
+  local STYLE    = Properties["Style"].Value
+  local S        = Properties["Number of segments"].Value
+  local A        = Accents[Properties["Accent color"].Value] or Accents["Purple"]
+  local MANUAL   = Properties["Time source"].Value == "Manual"
+  local DUR      = Properties["Meeting length (min)"].Value * 60
+  local EXT      = Properties["Extension (min)"].Value * 60
+  local WARN     = Properties["Warning (min left)"].Value * 60
+  local CRIT     = Properties["Critical (min left)"].Value * 60
+  local OFFSET   = Properties["UTC offset external time (h)"].Value * 3600
+
+  local startT, endT        -- epoch seconds
+  local paused, pausedLeft = false, nil
+  local extExtra = 0        -- extension in external mode
+  local lastState, lastTotal = nil, nil
+
+  ---------- Helper functions ----------
+  local function Fmt(sec)
+    sec = math.max(0, math.floor(sec))
+    local h, m, s = math.floor(sec / 3600), math.floor(sec % 3600 / 60), sec % 60
+    if h > 0 then return string.format("%d:%02d:%02d", h, m, s) end
+    return string.format("%02d:%02d", m, s)
+  end
+
+  local function Clock(t) return os.date("%H:%M", t) end
+
+  local function ParseTime(s)
+    if not s or s == "" then return nil end
+    local h, m = s:match("(%d%d?):(%d%d)")
+    if not h then return nil end
+    local d = os.date("*t")
+    local y, mo, da = s:match("(%d%d%d%d)-(%d%d)-(%d%d)")
+    local t = os.time{ year = tonumber(y) or d.year, month = tonumber(mo) or d.month,
+                       day = tonumber(da) or d.day, hour = tonumber(h), min = tonumber(m), sec = 0 }
+    return t + OFFSET
+  end
+
+  local function SetColor(col)
+    local hex = Hex(col)
+    for i = 1, S do
+      Paint.SetOn("Seg " .. i, hex)
+      Paint.SetOn("Mark " .. i, hex)
+    end
+    Paint.SetOn("StatusLed", hex)
+  end
+
+  local function SetLegends(totalSec)
+    if STYLE == "Dots" or STYLE == "Progress" or STYLE == "Compact" then return end
+    local mins = totalSec / 60
+    for i = 1, S do
+      Controls.Seg[i].Legend = tostring(math.floor(mins * (S - i + 1) / S + 0.5))
+    end
+  end
+
+  ---------- Draw segments ----------
+  local function DrawSegments(idx)   -- idx = current segment (1..S), S+1 = ended
+    for i = 1, S do
+      local seg, mark
+      if STYLE == "Steps" then
+        seg, mark = (i <= idx), (i <= idx)
+      elseif STYLE == "Track" then
+        seg, mark = false, (i == idx)
+      else
+        seg, mark = (i >= idx), (i >= idx)
+      end
+      Controls.Seg[i].Boolean = seg
+      Controls.Mark[i].Boolean = mark
+    end
+  end
+
+  ---------- Main update (every second) ----------
+  local function Update()
+    local now = os.time()
+    local total, remaining, state
+
+    if MANUAL and not startT then
+      total, remaining, state = DUR, DUR, "idle"
+    elseif not startT or not endT then
+      total, remaining, state = 0, 0, "none"
+    else
+      total = endT - startT
+      if paused then
+        remaining = pausedLeft
+        state = "paused"
+      elseif now < startT then
+        remaining = total
+        state = "waiting"
+      else
+        remaining = math.max(0, endT - now)
+        state = (remaining == 0) and "ended" or "running"
+      end
+    end
+
+    local elapsed = math.max(0, total - remaining)
+    local pct = (total > 0) and (elapsed / total * 100) or 0
+    local idx = (total > 0) and (math.floor(elapsed / total * S) + 1) or 1
+    if state == "ended" then idx = S + 1 end
+
+    local warn = (state == "running" or state == "paused") and remaining <= WARN and remaining > CRIT
+    local crit = (state == "running" or state == "paused") and remaining <= CRIT
+
+    -- Outputs
+    Controls.Remaining.Value = math.floor(remaining)
+    Controls.Progress.Value = pct
+    Controls.Running.Boolean = (state == "running")
+    Controls.Warning.Boolean = warn
+    Controls.Critical.Boolean = crit
+    Controls.Ended.Boolean = (state == "ended")
+
+    -- Text
+    if state == "none" then
+      Controls.RemainingText.String = "--:--"
+      Controls.StatusText.String = "No meeting"
+    elseif state == "waiting" then
+      Controls.RemainingText.String = Fmt(startT - now)
+      Controls.StatusText.String = "Starts " .. Clock(startT)
+    elseif state == "ended" then
+      Controls.RemainingText.String = "00:00"
+      Controls.StatusText.String = "Meeting has ended"
+    elseif state == "idle" then
+      Controls.RemainingText.String = Fmt(remaining)
+      Controls.StatusText.String = "Press Start"
+    elseif state == "paused" then
+      Controls.RemainingText.String = Fmt(remaining)
+      Controls.StatusText.String = "Paused"
+    else
+      Controls.RemainingText.String = Fmt(remaining)
+      Controls.StatusText.String = "Ends " .. Clock(endT) .. " • " .. math.floor(pct + 0.5) .. " %"
+    end
+
+    -- Color by state
+    local mode = crit and "crit" or (warn and "warn" or (state == "ended" and "crit" or "normal"))
+    if mode ~= lastState then
+      SetColor(mode == "crit" and C.red or (mode == "warn" and C.amber or A.c))
+      lastState = mode
+    end
+    Controls.StatusLed.Boolean = (state == "running") or (state == "ended")
+
+    if total ~= lastTotal then SetLegends(total); lastTotal = total end
+    DrawSegments(idx)
+
+    -- Start/Pause button text
+    if MANUAL then
+      Controls.StartStop.Legend = (state == "running") and "Pause" or "Start"
+    end
+  end
+
+  ---------- Manual mode ----------
+  Controls.StartStop.EventHandler = function(c)
+    if not MANUAL then return end
+    local now = os.time()
+    if c.Boolean then
+      if paused and pausedLeft then
+        local total = endT - startT
+        endT = now + pausedLeft
+        startT = endT - total
+        paused, pausedLeft = false, nil
+      elseif not startT or (endT and now >= endT) then
+        startT, endT = now, now + DUR
+        paused = false
+      end
+    else
+      if startT and endT and now < endT then
+        paused, pausedLeft = true, endT - now
+      end
+    end
+    Update()
+  end
+
+  Controls.Reset.EventHandler = function()
+    startT, endT, paused, pausedLeft = nil, nil, false, nil
+    extExtra = 0
+    Controls.StartStop.Boolean = false
+    if not MANUAL then
+      startT = ParseTime(Controls.StartTime.String)
+      local e = ParseTime(Controls.EndTime.String)
+      if startT and e then
+        if e <= startT then e = e + 86400 end
+        endT = e
+      end
+    end
+    Update()
+  end
+
+  Controls.Extend.EventHandler = function()
+    if MANUAL then
+      if startT then
+        endT = endT + EXT
+        if paused and pausedLeft then pausedLeft = pausedLeft + EXT end
+      else
+        DUR = DUR + EXT
+      end
+    else
+      if startT and endT then
+        endT = endT + EXT
+        extExtra = extExtra + EXT
+      end
+    end
+    Update()
+  end
+
+  ---------- External mode ----------
+  local function ReadExternal()
+    if MANUAL then return end
+    local s = ParseTime(Controls.StartTime.String)
+    local e = ParseTime(Controls.EndTime.String)
+    if s and e then
+      if e <= s then e = e + 86400 end
+      startT, endT = s, e
+    else
+      startT, endT = nil, nil
+    end
+    extExtra = 0
+    Update()
+  end
+  Controls.StartTime.EventHandler = ReadExternal
+  Controls.EndTime.EventHandler   = ReadExternal
+
+  -- New accent color (Accent In)
+  AccentSkip = { Seg = true, Mark = true, StatusLed = true }
+  OnAccentChange = function(a)
+    A = a
+    lastState = nil
+    Update()
+  end
+
+  ---------- Start ----------
+  local tick = Timer.New()
+  tick.EventHandler = Update
+  tick:Start(1)
+
+  if not MANUAL then ReadExternal() end
+  Update()
+end
+
+------------------------------------------------------------------
+-- I/O PAGE
+-- Q-SYS only shows pins for controls that are placed in a layout.
+-- This page collects all pinnable controls that are not shown on the panel page,
+-- so their pins become available (and can be tested in Emulate).
+------------------------------------------------------------------
+do
+  local MainPages  = GetPages
+  local MainLayout = GetControlLayout
+
+  local IO_FONT = "Montserrat"
+  local IO_ACC  = {124,58,237}
+  local IO_OFF  = {243,244,246}
+  local IO_TXT  = {31,31,41}
+  local IO_MUT  = {140,145,160}
+
+  function GetPages(props)
+    local p = MainPages(props)
+    table.insert(p, { name = "I/O" })
+    return p
+  end
+
+  local function IOLayout(props)
+    local main = MainLayout(props)
+    local layout, graphics = {}, {}
+    local list = {}
+    for _, c in ipairs(GetControls(props)) do
+      if c.UserPin then
+        local n = c.Count or 1
+        for i = 1, n do
+          local name = (n == 1) and c.Name or (c.Name .. " " .. i)
+          if not main[name] then table.insert(list, { name = name, def = c }) end
+        end
+      end
+    end
+
+    local pad, cols, cellW, cellH = 16, 3, 280, 32
+    local W = pad * 2 + cols * cellW
+    table.insert(graphics, { Type = "Text", Text = "I/O – connection pins   ·   Q-Core AV", Font = IO_FONT, FontSize = 16,
+      FontStyle = "Bold", Color = IO_TXT, HTextAlign = "Left", Position = {pad, pad}, Size = {W - 2*pad, 24} })
+    table.insert(graphics, { Type = "Text",
+      Text = "Controls used only for wiring. Enable the pins under Control Pins.",
+      Font = IO_FONT, FontSize = 11, Color = IO_MUT, HTextAlign = "Left",
+      Position = {pad, pad + 26}, Size = {W - 2*pad, 18} })
+    local y0 = pad + 54
+
+    for k, item in ipairs(list) do
+      local col = (k - 1) % cols
+      local row = math.floor((k - 1) / cols)
+      local x = pad + col * cellW
+      local y = y0 + row * cellH
+      local d = item.def
+      table.insert(graphics, { Type = "Text", Text = item.name, Font = IO_FONT, FontSize = 12,
+        Color = IO_TXT, HTextAlign = "Left", Position = {x, y + 4}, Size = {140, 20} })
+      local pos, size = {x + 146, y + 2}, {120, 24}
+      local l
+      if d.ControlType == "Button" then
+        l = { Style = "Button", ButtonStyle = (d.ButtonType == "Trigger") and "Trigger" or "Toggle",
+              Legend = "", Color = IO_ACC, OffColor = IO_OFF, UnlinkOffColor = true,
+              StrokeWidth = 0, CornerRadius = 6, Position = pos, Size = {48, 24} }
+      elseif d.ControlType == "Indicator" and d.IndicatorType == "Led" then
+        l = { Style = "Led", Color = IO_ACC, OffColor = IO_OFF, StrokeWidth = 0,
+              Position = {x + 146, y + 6}, Size = {16, 16} }
+      elseif d.ControlType == "Indicator" then
+        l = { Style = "Text", IsReadOnly = true, Font = IO_FONT, FontSize = 11, Color = IO_OFF,
+              TextColor = IO_TXT, StrokeWidth = 0, HTextAlign = "Left", Position = pos, Size = size }
+      else -- Knob / Text
+        l = { Style = "Text", Font = IO_FONT, FontSize = 11, Color = {255,255,255},
+              TextColor = IO_TXT, StrokeWidth = 1, StrokeColor = {209,213,219},
+              HTextAlign = "Center", Position = pos, Size = size }
+      end
+      layout[item.name] = l
+    end
+
+    local rows = math.max(1, math.ceil(#list / cols))
+    local H = y0 + rows * cellH + pad
+    if #list == 0 then
+      table.insert(graphics, { Type = "Text", Text = "All pinnable controls are on the panel page.",
+        Font = IO_FONT, FontSize = 12, Color = IO_MUT, HTextAlign = "Left",
+        Position = {pad, y0}, Size = {W - 2*pad, 20} })
+      H = y0 + 20 + pad
+    end
+    table.insert(graphics, 1, { Type = "GroupBox", Fill = {255,255,255}, StrokeColor = {209,213,219},
+      StrokeWidth = 1, CornerRadius = 14, Position = {0, 0}, Size = {W, H} })
+    return layout, graphics
+  end
+
+  function GetControlLayout(props)
+    local nMain = #MainPages(props)
+    local pi = (props["page_index"] and props["page_index"].Value) or 1
+    if pi > nMain then return IOLayout(props) end
+    return MainLayout(props)
+  end
+end
+
+------------------------------------------------------------------
+-- PRETTY NAMES (Q-Core AV standard: Group~Name, groups Control/Status/Meter/Setup/Pins/Style)
+-- Set on every layout entry (incl. the I/O page); array elements get their number, e.g. "Control~Drop 3".
+-- Control names are unchanged, so scripts and existing designs keep working.
+------------------------------------------------------------------
+QCorePretty = {
+  ["AccentIn"] = "Pins~Accent In",
+  ["Critical"] = "Pins~Critical",
+  ["EndTime"] = "Pins~End Time",
+  ["Ended"] = "Pins~Ended",
+  ["Extend"] = "Control~Extend",
+  ["Mark"] = "Status~Progress Marker",
+  ["Progress"] = "Pins~Progress",
+  ["Remaining"] = "Pins~Remaining",
+  ["RemainingText"] = "Status~Remaining Text",
+  ["Reset"] = "Control~Reset",
+  ["Running"] = "Pins~Running",
+  ["Seg"] = "Status~Progress Segment",
+  ["StartStop"] = "Control~Start Stop",
+  ["StartTime"] = "Pins~Start Time",
+  ["StatusLed"] = "Status~Status LED",
+  ["StatusText"] = "Status~Status Text",
+  ["Subject"] = "Pins~Subject",
+  ["Warning"] = "Pins~Warning",
+}
+do local BaseGetControlLayout = GetControlLayout
+  local Groups = { Control = true, Status = true, Meter = true, Setup = true, Pins = true, Style = true }
+  local function ok(pn)
+    if type(pn) ~= "string" then return false end
+    local g, rest = pn:match("^([^~]+)~([^~]+)$")
+    return g ~= nil and Groups[g] == true
+  end
+  function GetControlLayout(props)
+    local layout, graphics = BaseGetControlLayout(props)
+    if type(layout) == "table" then
+      for name, entry in pairs(layout) do
+        if type(entry) == "table" and not ok(entry.PrettyName) then
+          local base, idx = name:match("^(.-) (%d+)$")
+          if QCorePretty[name] then entry.PrettyName = QCorePretty[name]
+          elseif base and QCorePretty[base] then entry.PrettyName = QCorePretty[base] .. " " .. idx end
+        end
+      end
+    end
+    return layout, graphics
+  end
+end

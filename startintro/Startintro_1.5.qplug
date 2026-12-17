@@ -1,0 +1,756 @@
+-- Startintro för Q-SYS  v1.4
+-- Start-/avstängningsanimation på pekpanelen, synkad mot projektor (PJLink) och duk.
+-- v1.5 (2026-11): Q-Core AV-standard – kategori Q-Core AV~, Author Q-Core AV, PrettyName Grupp~Namn. Kontrollnamnen är oförändrade.
+
+PluginInfo = {
+  Name = "Q-Core AV~Startintro med PJLink",
+  Version = "1.5",
+  BuildVersion = "1.5.0.0",
+  Id = "a36e5e0a-ea7f-4f30-8782-7368bd588fd6",
+  Author = "Q-Core AV",
+  Description = "Start- och avstängningsanimation i flera teman, språk och panelformat (16:10 / 16:9), med projektorsynk och dukstyrning – Q-Core AV",
+  ShowDebug = true
+}
+
+function GetColor(props)
+  return { 30, 60, 110 }
+end
+
+function GetPrettyName(props)
+  return "Startintro " .. PluginInfo.Version
+end
+
+function GetProperties()
+  return {
+    { Name = "Panelformat",         Type = "enum",
+      Choices = { "16:10 (TSC-70/101-G3)", "16:9 (TSC-50-G3)", "Båda" }, Value = "16:10 (TSC-70/101-G3)" },
+    { Name = "Projektorstyrning",   Type = "enum",    Choices = { "PJLink", "Ingen" }, Value = "PJLink" },
+    { Name = "Vänta på projektor",  Type = "boolean", Value = true },
+    { Name = "Max väntetid (s)",    Type = "integer", Min = 10, Max = 300, Value = 60 },
+    { Name = "Statusintervall (s)", Type = "integer", Min = 1,  Max = 10,  Value = 3 },
+    { Name = "Dukpuls (s)",         Type = "double",  Min = 0,  Max = 120, Value = 1.0 }
+  }
+end
+
+function RectifyProperties(props)
+  local pj = props["Projektorstyrning"].Value == "PJLink"
+  props["Vänta på projektor"].IsHidden = not pj
+  props["Max väntetid (s)"].IsHidden = not pj
+  props["Statusintervall (s)"].IsHidden = not pj
+  return props
+end
+
+local TIME_CONTROLS = {
+  { "TimeScreenDown", "Duken rullas ner (s)",  "Tider~Start: duken rullas ner" },
+  { "TimeProjector",  "Projektorn tänds (s)",  "Tider~Start: projektorn tänds" },
+  { "TimeImageIn",    "Bild tonar in (s)",     "Tider~Start: bild tonar in" },
+  { "TimeImageOut",   "Bild släcks (s)",       "Tider~Stopp: bild släcks" },
+  { "TimeScreenUp",   "Duken rullas upp (s)",  "Tider~Stopp: duken rullas upp" }
+}
+
+function GetControls(props)
+  local c = {
+    { Name = "Start",        ControlType = "Button",    ButtonType = "Trigger",   Count = 1, UserPin = true, PinStyle = "Input" },
+    { Name = "Stop",         ControlType = "Button",    ButtonType = "Trigger",   Count = 1, UserPin = true, PinStyle = "Input" },
+    { Name = "TestIntro",    ControlType = "Button",    ButtonType = "Trigger",   Count = 1, UserPin = true, PinStyle = "Input" },
+    { Name = "TestStop",     ControlType = "Button",    ButtonType = "Trigger",   Count = 1, UserPin = true, PinStyle = "Input" },
+    { Name = "ReloadFrames", ControlType = "Button",    ButtonType = "Trigger",   Count = 1, UserPin = true, PinStyle = "Input" },
+    { Name = "IntroImage",   ControlType = "Button",    ButtonType = "Momentary", Count = 1, UserPin = false },
+    { Name = "IntroActive",  ControlType = "Indicator", IndicatorType = "Led",    Count = 1, UserPin = true, PinStyle = "Output" },
+    { Name = "SystemOn",     ControlType = "Indicator", IndicatorType = "Led",    Count = 1, UserPin = true, PinStyle = "Output" },
+    { Name = "ScreenDown",   ControlType = "Indicator", IndicatorType = "Led",    Count = 1, UserPin = true, PinStyle = "Output" },
+    { Name = "ScreenUp",     ControlType = "Indicator", IndicatorType = "Led",    Count = 1, UserPin = true, PinStyle = "Output" },
+    { Name = "Status",       ControlType = "Indicator", IndicatorType = "Text",   Count = 1, UserPin = true, PinStyle = "Output" },
+    { Name = "FrameCount",   ControlType = "Indicator", IndicatorType = "Text",   Count = 1, UserPin = false },
+    { Name = "ProjectorIP",  ControlType = "Text",      Count = 1, UserPin = true, PinStyle = "Both" },
+    { Name = "PJLinkPass",   ControlType = "Text",      Count = 1, UserPin = false },
+    { Name = "JsonPath",     ControlType = "Text",      Count = 1, UserPin = true, PinStyle = "Both" },
+    { Name = "Theme",        ControlType = "Text",      Count = 1, UserPin = true, PinStyle = "Both" },
+    { Name = "Language",     ControlType = "Text",      Count = 1, UserPin = true, PinStyle = "Both" },
+    { Name = "UciName",      ControlType = "Text",      Count = 1, UserPin = false },
+    { Name = "UciPage",      ControlType = "Text",      Count = 1, UserPin = false },
+    { Name = "UciLayer",     ControlType = "Text",      Count = 1, UserPin = false }
+  }
+  for _, t in ipairs(TIME_CONTROLS) do
+    table.insert(c, { Name = t[1], ControlType = "Knob", ControlUnit = "Seconds", Min = 0, Max = 120,
+                      Count = 1, UserPin = true, PinStyle = "Both" })
+  end
+  if props["Panelformat"].Value == "Båda" then
+    table.insert(c, { Name = "IntroImage169", ControlType = "Button", ButtonType = "Momentary", Count = 1, UserPin = false })
+  end
+  return c
+end
+
+function GetControlLayout(props)
+  local layout, graphics = {}, {}
+  local W = 400
+  local function label(text, x, y, w)
+    table.insert(graphics, { Type = "Text", Text = text, Position = { x, y }, Size = { w or 110, 18 },
+      FontSize = 11, HTextAlign = "Right" })
+  end
+  local function group(text, y, h)
+    table.insert(graphics, { Type = "GroupBox", Text = text, Fill = { 235, 238, 245 }, CornerRadius = 6,
+      StrokeWidth = 1, Position = { 5, y }, Size = { W - 10, h } })
+  end
+
+  table.insert(graphics, { Type = "Header", Text = "Startintro", Position = { 5, 5 }, Size = { W - 10, 20 }, FontSize = 14 })
+
+  -- Styrning
+  group("Styrning", 30, 60)
+  layout["Start"]     = { PrettyName = "Styrning~Starta system", Style = "Button", Legend = "Starta",
+                          Position = { 15, 55 }, Size = { 86, 28 }, Color = { 40, 160, 80 } }
+  layout["Stop"]      = { PrettyName = "Styrning~Stäng av system", Style = "Button", Legend = "Stäng av",
+                          Position = { 108, 55 }, Size = { 86, 28 }, Color = { 190, 50, 50 } }
+  layout["TestIntro"] = { PrettyName = "Styrning~Testa start", Style = "Button", Legend = "Testa start",
+                          Position = { 201, 55 }, Size = { 86, 28 } }
+  layout["TestStop"]  = { PrettyName = "Styrning~Testa avstängning", Style = "Button", Legend = "Testa stopp",
+                          Position = { 294, 55 }, Size = { 90, 28 } }
+
+  -- Status
+  group("Status", 95, 95)
+  label("System på", 10, 120, 80)
+  layout["SystemOn"]    = { PrettyName = "Status~System på", Style = "Led", Color = { 0, 200, 0 },
+                            Position = { 95, 120 }, Size = { 18, 18 } }
+  label("Intro aktiv", 130, 120, 80)
+  layout["IntroActive"] = { PrettyName = "Status~Intro aktiv", Style = "Led", Color = { 60, 160, 255 },
+                            Position = { 215, 120 }, Size = { 18, 18 } }
+  label("Bilder", 240, 120, 55)
+  layout["FrameCount"]  = { PrettyName = "Status~Antal bilder", Style = "Text",
+                            Position = { 300, 118 }, Size = { 84, 22 } }
+  layout["Status"]      = { PrettyName = "Status~Status", Style = "Text", HTextAlign = "Left",
+                            Position = { 15, 150 }, Size = { 369, 28 } }
+
+  -- Förhandsvisning
+  local fmt = props["Panelformat"].Value
+  if fmt == "Båda" then
+    group("Introbilder (dra in rätt bild i varje UCI)", 195, 235)
+    table.insert(graphics, { Type = "Text", Text = "16:10 – TSC-70/101-G3", Position = { 12, 216 }, Size = { 184, 16 }, FontSize = 10 })
+    layout["IntroImage"] = { PrettyName = "Intro~Introbild 16:10", Style = "Button", Legend = "",
+                             Position = { 14, 236 }, Size = { 180, 112 }, Color = { 10, 18, 38 } }
+    table.insert(graphics, { Type = "Text", Text = "16:9 – TSC-50-G3", Position = { 204, 216 }, Size = { 184, 16 }, FontSize = 10 })
+    layout["IntroImage169"] = { PrettyName = "Intro~Introbild 16:9", Style = "Button", Legend = "",
+                                Position = { 206, 236 }, Size = { 180, 101 }, Color = { 10, 18, 38 } }
+  elseif fmt == "16:9 (TSC-50-G3)" then
+    group("Introbild 16:9 (dra in denna i UCI:n)", 195, 235)
+    layout["IntroImage"] = { PrettyName = "Intro~Introbild", Style = "Button", Legend = "",
+                             Position = { 40, 225 }, Size = { 320, 180 }, Color = { 10, 18, 38 } }
+  else
+    group("Introbild 16:10 (dra in denna i UCI:n)", 195, 235)
+    layout["IntroImage"] = { PrettyName = "Intro~Introbild", Style = "Button", Legend = "",
+                             Position = { 40, 220 }, Size = { 320, 200 }, Color = { 10, 18, 38 } }
+  end
+
+  -- Tider
+  group("Tider och duk", 435, 200)
+  local y = 460
+  for _, t in ipairs(TIME_CONTROLS) do
+    label(t[2], 10, y + 2, 150)
+    layout[t[1]] = { PrettyName = t[3], Style = "Text", Position = { 165, y }, Size = { 70, 22 } }
+    y = y + 28
+  end
+  label("Duk ner (utgång)", 10, y + 2, 150)
+  layout["ScreenDown"] = { PrettyName = "Duk~Duk ner", Style = "Led", Color = { 255, 180, 0 },
+                           Position = { 165, y + 2 }, Size = { 18, 18 } }
+  label("Duk upp (utgång)", 190, y + 2, 120)
+  layout["ScreenUp"]   = { PrettyName = "Duk~Duk upp", Style = "Led", Color = { 255, 180, 0 },
+                           Position = { 315, y + 2 }, Size = { 18, 18 } }
+
+  -- Inställningar
+  group("Inställningar", 640, 301)
+  local rows = {
+    { "Theme",       "Tema",            "Inställningar~Tema",           "ComboBox" },
+    { "Language",    "Språk",           "Inställningar~Språk",          "ComboBox" },
+    { "ProjectorIP", "Projektor-IP",    "Inställningar~Projektor-IP" },
+    { "PJLinkPass",  "PJLink-lösenord", "Inställningar~PJLink-lösenord" },
+    { "JsonPath",    "Bildmapp",        "Inställningar~Bildmapp" },
+    { "UciName",     "UCI-namn",        "Inställningar~UCI-namn" },
+    { "UciPage",     "UCI-sida",        "Inställningar~UCI-sida" },
+    { "UciLayer",    "UCI-lager",       "Inställningar~UCI-lager" }
+  }
+  y = 665
+  for _, r in ipairs(rows) do
+    label(r[2], 10, y + 2, 110)
+    layout[r[1]] = { PrettyName = r[3], Style = r[4] or "Text", HTextAlign = "Left",
+                     Position = { 125, y }, Size = { 259, 22 } }
+    y = y + 28
+  end
+  layout["ReloadFrames"] = { PrettyName = "Inställningar~Ladda om bilder", Style = "Button",
+                             Legend = "Ladda om bilder", Position = { 125, y + 4 }, Size = { 140, 26 } }
+
+  return layout, graphics
+end
+
+--------------------------------------------------------------------------
+-- Körtid
+--------------------------------------------------------------------------
+if Controls then
+  local json = require("rapidjson")
+
+  local FORMAT    = Properties["Panelformat"].Value
+  local SUFFIX1   = (FORMAT == "16:9 (TSC-50-G3)") and "_169" or ""   -- huvudbild
+  local SUFFIX2   = (FORMAT == "Båda") and "_169" or nil               -- extra 16:9-bild
+  local MODE      = Properties["Projektorstyrning"].Value
+  local WAIT_PROJ = Properties["Vänta på projektor"].Value and MODE == "PJLink"
+  local MAX_WAIT  = Properties["Max väntetid (s)"].Value
+  local POLL_SECS = Properties["Statusintervall (s)"].Value
+  local PULSE     = Properties["Dukpuls (s)"].Value
+
+  -- standardtider (sekunder) om fältet står på 0
+  local DEF = { TimeScreenDown = 5, TimeProjector = 2, TimeImageIn = 1.5, TimeImageOut = 2, TimeScreenUp = 2.5 }
+
+  local seqs = { start = {}, stop = {} }
+  local seqs2 = { start = {}, stop = {} }   -- 16:9 när Panelformat = Båda
+  local phases = { start = {}, stop = {} }
+  local state = "off"          -- off, starting, warming, on, stopping
+  local testing = false
+  local runId = 0
+  local elapsed = 0
+  local projOn = false
+  local holdCont = nil         -- fortsättning som väntar på projektorn
+  local waitExpired = false
+  local pulseId = 0
+
+  local frameTimer = Timer.New()
+  local pollTimer  = Timer.New()
+  local curSeq, curIdx, curEnd, onDone = {}, 1, 1, nil
+
+  ------------------------------------------------------------------ hjälp
+  local function setStatus(txt)
+    Controls.Status.String = txt
+    print("[Startintro] " .. txt)
+  end
+
+  local function T(name)
+    local v = Controls[name].Value
+    if not v or v <= 0 then v = DEF[name] end
+    return v
+  end
+
+  local function setImage(ctl, data)
+    if not ctl then return end
+    local ok, err = pcall(function()
+      ctl.Style = json.encode({ DrawChrome = false, Legend = "", IconData = data or "" })
+    end)
+    if not ok then print("[Startintro] Kunde inte sätta bild: " .. tostring(err)) end
+  end
+
+  -- Visar bildruta i på alla bildkontroller (16:10 och ev. 16:9)
+  local function showFrame(seq, i)
+    setImage(Controls.IntroImage, seq[i])
+    if SUFFIX2 and Controls.IntroImage169 then
+      local key = (seq == seqs.start) and "start" or "stop"
+      local s2 = seqs2[key]
+      if s2 and s2[i] then setImage(Controls.IntroImage169, s2[i]) end
+    end
+  end
+
+  local function setLayer(visible)
+    local uci, page, layer = Controls.UciName.String, Controls.UciPage.String, Controls.UciLayer.String
+    if uci == "" or page == "" or layer == "" then return end
+    if not (Uci and Uci.SetLayerVisibility) then
+      print("[Startintro] Uci.SetLayerVisibility finns inte här – använd utgången 'Intro aktiv'.")
+      return
+    end
+    local ok, err = pcall(Uci.SetLayerVisibility, uci, page, layer, visible, visible and "none" or "fade")
+    if not ok then print("[Startintro] Lagerfel: " .. tostring(err)) end
+  end
+
+  local function pulse(name)
+    local other = (name == "ScreenDown") and "ScreenUp" or "ScreenDown"
+    Controls[other].Boolean = false
+    Controls[name].Boolean = true
+    pulseId = pulseId + 1
+    if PULSE and PULSE > 0 then
+      local my = pulseId
+      Timer.CallAfter(function()
+        if my == pulseId then Controls[name].Boolean = false end
+      end, PULSE)
+    end
+  end
+
+  local function stopAll()
+    frameTimer:Stop()
+    pollTimer:Stop()
+    onDone = nil
+    holdCont = nil
+  end
+
+  ------------------------------------------------------------------ teman
+  local themeList, langList = {}, {}
+
+  local function folderPath()
+    local p = (Controls.JsonPath.String:gsub("/+$", ""))
+    if p:match("%.json$") then p = p:match("^(.*)/[^/]*$") or "" end
+    return p
+  end
+
+  local function loadThemes()
+    themeList, langList = {}, {}
+    local f = io.open(folderPath() .. "/themes.json", "r")
+    if f then
+      local ok, d = pcall(json.decode, f:read("a"))
+      f:close()
+      if ok and type(d) == "table" then
+        themeList = type(d.themes) == "table" and d.themes or {}
+        langList = type(d.languages) == "table" and d.languages or {}
+      end
+    end
+    local tn, ln = {}, {}
+    for _, t in ipairs(themeList) do table.insert(tn, t.name) end
+    for _, l in ipairs(langList) do table.insert(ln, l.name) end
+    Controls.Theme.Choices = tn
+    Controls.Language.Choices = ln
+    if Controls.Theme.String == "" and tn[1] then Controls.Theme.String = tn[1] end
+    if Controls.Language.String == "" and ln[1] then Controls.Language.String = ln[1] end
+  end
+
+  local function currentFile(suffix)
+    local tid, lid
+    for _, t in ipairs(themeList) do if t.name == Controls.Theme.String then tid = t.id end end
+    for _, l in ipairs(langList) do if l.name == Controls.Language.String then lid = l.id end end
+    if tid and lid then return folderPath() .. "/" .. tid .. "_" .. lid .. (suffix or "") .. ".json" end
+    if Controls.JsonPath.String:match("%.json$") then return Controls.JsonPath.String end
+    return folderPath() .. "/frames.json"
+  end
+
+  ------------------------------------------------------------------ bilder
+  local function range(r)
+    if type(r) == "table" and tonumber(r[1]) and tonumber(r[2]) then
+      return { tonumber(r[1]), tonumber(r[2]) }
+    end
+    return nil
+  end
+
+  local function readJson(path)
+    local f = io.open(path, "r")
+    if not f then return nil, "Hittar inte " .. path end
+    local txt = f:read("a")
+    f:close()
+    local ok, data = pcall(json.decode, txt)
+    if not ok or type(data) ~= "table" then return nil, "Ogiltig JSON i " .. path end
+    return data
+  end
+
+  local function loadFrames()
+    local path = currentFile(SUFFIX1)
+    seqs = { start = {}, stop = {} }
+    seqs2 = { start = {}, stop = {} }
+    Controls.FrameCount.String = "0 / 0"
+    local data, err = readJson(path)
+    if not data then
+      setStatus(err)
+      return false
+    end
+    seqs.start = (type(data.start) == "table" and data.start) or (type(data.frames) == "table" and data.frames) or {}
+    seqs.stop  = (type(data.stop) == "table" and data.stop) or {}
+
+    local sp = type(data.start_phases) == "table" and data.start_phases or {}
+    local pp = type(data.stop_phases) == "table" and data.stop_phases or {}
+    phases.start = { duk = range(sp.duk), projektor = range(sp.projektor), bild = range(sp.bild) }
+    phases.stop  = { bild = range(pp.bild), duk = range(pp.duk), slut = range(pp.slut) }
+    -- äldre filer utan faser: hela sekvensen räknas som en fas
+    if not (phases.start.duk or phases.start.projektor or phases.start.bild) and #seqs.start > 0 then
+      phases.start.duk = { 1, #seqs.start }
+    end
+    if not (phases.stop.bild or phases.stop.duk or phases.stop.slut) and #seqs.stop > 0 then
+      phases.stop.duk = { 1, #seqs.stop }
+    end
+
+    Controls.FrameCount.String = string.format("%d / %d", #seqs.start, #seqs.stop)
+    local msg = string.format("%s (%s): %d start, %d stopp", data.theme or "Bilder", data.lang or "?", #seqs.start, #seqs.stop)
+
+    -- extra 16:9-uppsättning
+    if SUFFIX2 then
+      local d2, err2 = readJson(currentFile(SUFFIX2))
+      if not d2 then
+        msg = msg .. " – 16:9 saknas: " .. err2
+      else
+        seqs2.start = type(d2.start) == "table" and d2.start or {}
+        seqs2.stop  = type(d2.stop) == "table" and d2.stop or {}
+        if #seqs2.start ~= #seqs.start or #seqs2.stop ~= #seqs.stop then
+          msg = msg .. " – varning: 16:9 har annat antal bilder"
+        else
+          msg = msg .. " + 16:9"
+        end
+      end
+    end
+    setStatus(msg)
+    if #seqs.start > 0 then showFrame(seqs.start, 1) end
+    return #seqs.start > 0
+  end
+
+  ------------------------------------------------------------------ uppspelning
+  -- Spelar bildrutorna i r (t.ex. {1,9}) jämnt fördelade över 'duration' sekunder
+  local function playRange(seq, r, duration, done)
+    frameTimer:Stop()
+    onDone = nil
+    local a = r and r[1] or 1
+    local b = r and math.min(r[2], #seq) or 0
+    if not r or a > b then
+      if done then done() end
+      return
+    end
+    curSeq, curIdx, curEnd, onDone = seq, a, b, done
+    showFrame(seq, a)
+    frameTimer:Start(math.max(0.05, duration / (b - a + 1)))
+  end
+
+  frameTimer.EventHandler = function()
+    curIdx = curIdx + 1
+    if curIdx <= curEnd then
+      showFrame(curSeq, curIdx)
+    else
+      frameTimer:Stop()
+      local cb = onDone
+      onDone = nil
+      if cb then cb() end
+    end
+  end
+
+  ------------------------------------------------------------------ PJLink
+  local function toHex(s)
+    return (s:gsub(".", function(c) return string.format("%02x", c:byte()) end))
+  end
+
+  local function md5hex(s)
+    local ok, d = pcall(Crypto.Digest, "md5", s)
+    if not ok or not d then return nil end
+    if #d == 32 then return d:lower() end
+    return toHex(d)
+  end
+
+  local sockets = {}
+
+  local function pjSend(cmd, cb)
+    if MODE ~= "PJLink" then return end
+    local ip = Controls.ProjectorIP.String
+    if ip == "" then
+      setStatus("Ingen projektor-IP angiven")
+      return
+    end
+    local sock = TcpSocket.New()
+    sock.ReadTimeout = 5
+    sock.WriteTimeout = 5
+    sockets[sock] = true
+    local done = false
+
+    local function close()
+      if done then return end
+      done = true
+      pcall(function() sock:Disconnect() end)
+      sockets[sock] = nil
+    end
+
+    local function handleLine(line)
+      if line:match("^PJLINK 0") then
+        sock:Write(cmd .. "\r")
+      elseif line:match("^PJLINK 1") then
+        local rnd = line:match("^PJLINK 1 (%x+)")
+        local hash = rnd and md5hex(rnd .. Controls.PJLinkPass.String)
+        if not hash then
+          setStatus("PJLink: kunde inte beräkna lösenord")
+          close()
+          return
+        end
+        sock:Write(hash .. cmd .. "\r")
+      elseif line:match("^PJLINK ERRA") then
+        setStatus("PJLink: fel lösenord")
+        close()
+      elseif line:match("^%%1") then
+        if cb then cb(line) end
+        close()
+      end
+    end
+
+    sock.EventHandler = function(s, evt, err)
+      if evt == TcpSocket.Events.Data then
+        local line = s:ReadLine(TcpSocket.EOL.Custom, "\r")
+        while line do
+          handleLine(line)
+          if done then return end
+          line = s:ReadLine(TcpSocket.EOL.Custom, "\r")
+        end
+      elseif evt == TcpSocket.Events.Error or evt == TcpSocket.Events.Timeout then
+        if not done then setStatus("Projektor svarar inte (" .. tostring(err or evt) .. ")") end
+        close()
+      elseif evt == TcpSocket.Events.Closed then
+        close()
+      end
+    end
+
+    Timer.CallAfter(close, 8)
+    sock:Connect(ip, 4352)
+  end
+
+  ------------------------------------------------------------------ projektorsynk
+  local function resumeFromHold(msg)
+    if msg then setStatus(msg) end
+    local c = holdCont
+    holdCont = nil
+    if c then
+      state = "starting"
+      c()
+    end
+  end
+
+  -- Går vidare direkt om projektorn är på (eller om vi inte ska vänta), annars väntar vi
+  local function waitForProjector(cont)
+    if not WAIT_PROJ or projOn or waitExpired then
+      cont()
+      return
+    end
+    state = "warming"
+    holdCont = cont
+    setStatus("Projektorn värms upp ...")
+  end
+
+  pollTimer.EventHandler = function()
+    elapsed = elapsed + POLL_SECS
+    if elapsed >= MAX_WAIT then
+      pollTimer:Stop()
+      waitExpired = true
+      if holdCont then
+        resumeFromHold("Max väntetid nådd – kontrollera projektorn")
+      else
+        setStatus("Max väntetid nådd – kontrollera projektorn")
+      end
+      return
+    end
+    local myRun = runId
+    pjSend("%1POWR ?", function(resp)
+      if myRun ~= runId then return end
+      local v = resp:match("POWR=(%d)")
+      if v == "1" then
+        projOn = true
+        pollTimer:Stop()
+        resumeFromHold("Projektorn är på")
+      elseif v == "3" then
+        if state == "warming" then setStatus(string.format("Projektorn värms upp ... (%d s)", elapsed)) end
+      elseif v == "0" then
+        setStatus("Projektorn är avstängd – skickar på-kommando igen")
+        pjSend("%1POWR 1")
+      elseif v == "2" then
+        setStatus("Projektorn kyls fortfarande ned – väntar")
+      elseif resp:match("ERR") then
+        setStatus("Projektor rapporterar fel: " .. resp)
+      end
+    end)
+  end
+
+  ------------------------------------------------------------------ start
+  local function finishStart()
+    stopAll()
+    setLayer(false)
+    Controls.IntroActive.Boolean = false
+    state = "on"
+    Controls.SystemOn.Boolean = true
+    if Controls.Status.String:find("^Max väntetid") == nil then setStatus("Systemet är på") end
+  end
+
+  local function startSystem()
+    if state == "starting" or state == "warming" then return end
+    if #seqs.start == 0 then loadFrames() end
+    runId = runId + 1
+    local my = runId
+    stopAll()
+    testing = false
+    state = "starting"
+    projOn = false
+    waitExpired = false
+    elapsed = 0
+    Controls.SystemOn.Boolean = false
+    pjSend("%1POWR 1")
+    pulse("ScreenDown")
+    Controls.IntroActive.Boolean = true
+    setLayer(true)
+    setStatus("Startar system ...")
+    if MODE == "PJLink" then pollTimer:Start(POLL_SECS) end
+
+    local S, P = seqs.start, phases.start
+    playRange(S, P.duk, T("TimeScreenDown"), function()
+      if my ~= runId then return end
+      playRange(S, P.projektor, T("TimeProjector"), function()
+        if my ~= runId then return end
+        waitForProjector(function()
+          if my ~= runId then return end
+          playRange(S, P.bild, T("TimeImageIn"), function()
+            if my ~= runId then return end
+            -- kort paus på "Välkommen" innan lagret tonas bort
+            Timer.CallAfter(function() if my == runId then finishStart() end end, 1.5)
+          end)
+        end)
+      end)
+    end)
+  end
+
+  ------------------------------------------------------------------ stopp
+  local function finishStop()
+    stopAll()
+    setLayer(false)
+    Controls.IntroActive.Boolean = false
+    state = "off"
+    setStatus("Systemet är avstängt")
+  end
+
+  local function stopSystem()
+    if state == "stopping" then return end
+    if #seqs.stop == 0 then loadFrames() end
+    runId = runId + 1
+    local my = runId
+    stopAll()
+    testing = false
+    state = "stopping"
+    projOn = false
+    Controls.SystemOn.Boolean = false
+    pjSend("%1POWR 0")
+    Controls.IntroActive.Boolean = true
+    setLayer(true)
+    setStatus("Stänger av ...")
+
+    local S, P = seqs.stop, phases.stop
+    playRange(S, P.bild, T("TimeImageOut"), function()
+      if my ~= runId then return end
+      pulse("ScreenUp")   -- duken startar när den rullas upp i animationen
+      playRange(S, P.duk, T("TimeScreenUp"), function()
+        if my ~= runId then return end
+        playRange(S, P.slut, 1.0, function()
+          if my ~= runId then return end
+          Timer.CallAfter(function() if my == runId then finishStop() end end, 1.0)
+        end)
+      end)
+    end)
+  end
+
+  ------------------------------------------------------------------ test (utan projektor/duk)
+  local function testPlay(which)
+    if state == "starting" or state == "warming" or state == "stopping" then
+      setStatus("Kan inte testa medan systemet startar eller stängs av")
+      return
+    end
+    if #seqs[which] == 0 then loadFrames() end
+    if #seqs[which] == 0 then
+      setStatus("Inga bilder laddade")
+      return
+    end
+    runId = runId + 1
+    local my = runId
+    stopAll()
+    testing = true
+    Controls.IntroActive.Boolean = true
+    setLayer(true)
+    setStatus(which == "start" and "Testar startanimation ..." or "Testar avstängningsanimation ...")
+
+    local function done()
+      if my ~= runId then return end
+      Timer.CallAfter(function()
+        if my ~= runId or not testing then return end
+        testing = false
+        setLayer(false)
+        Controls.IntroActive.Boolean = false
+        setStatus("Test klart")
+      end, 1.5)
+    end
+
+    local S = seqs[which]
+    if which == "start" then
+      local P = phases.start
+      playRange(S, P.duk, T("TimeScreenDown"), function()
+        if my ~= runId then return end
+        playRange(S, P.projektor, T("TimeProjector"), function()
+          if my ~= runId then return end
+          playRange(S, P.bild, T("TimeImageIn"), done)
+        end)
+      end)
+    else
+      local P = phases.stop
+      playRange(S, P.bild, T("TimeImageOut"), function()
+        if my ~= runId then return end
+        playRange(S, P.duk, T("TimeScreenUp"), function()
+          if my ~= runId then return end
+          playRange(S, P.slut, 1.0, done)
+        end)
+      end)
+    end
+  end
+
+  ------------------------------------------------------------------ händelser
+  Controls.Start.EventHandler        = function() startSystem() end
+  Controls.Stop.EventHandler         = function() stopSystem() end
+  Controls.TestIntro.EventHandler    = function() testPlay("start") end
+  Controls.TestStop.EventHandler     = function() testPlay("stop") end
+  Controls.JsonPath.EventHandler     = function() loadThemes(); loadFrames() end
+  Controls.Theme.EventHandler        = function() loadFrames() end
+  Controls.Language.EventHandler     = function() loadFrames() end
+  Controls.ReloadFrames.EventHandler = function() loadThemes(); loadFrames() end
+
+  ------------------------------------------------------------------ uppstart
+  for name, v in pairs(DEF) do
+    if Controls[name].Value <= 0 then Controls[name].Value = v end
+  end
+  if Controls.JsonPath.String == "" or Controls.JsonPath.String == "media/intro/frames.json" then
+    Controls.JsonPath.String = "media/intro"
+  end
+  loadThemes()
+  Controls.IntroActive.Boolean = false
+  Controls.ScreenDown.Boolean = false
+  Controls.ScreenUp.Boolean = false
+  loadFrames()
+  if MODE ~= "PJLink" then
+    setStatus(Controls.Status.String .. " – ingen projektorstyrning")
+  end
+end
+
+------------------------------------------------------------------
+-- PRETTY NAMES (Q-Core AV standard: Group~Name, groups Control/Status/Meter/Setup/Pins/Style)
+-- Set on every layout entry (incl. the I/O page); array elements get their number, e.g. "Control~Drop 3".
+-- Control names are unchanged, so scripts and existing designs keep working.
+------------------------------------------------------------------
+QCorePretty = {
+  ["FrameCount"] = "Status~Frame Count",
+  ["IntroActive"] = "Status~Intro Active",
+  ["IntroImage"] = "Status~Intro Image",
+  ["IntroImage169"] = "Status~Intro Image 16:9",
+  ["JsonPath"] = "Setup~Frames Path",
+  ["Language"] = "Setup~Language",
+  ["PJLinkPass"] = "Setup~PJLink Password",
+  ["ProjectorIP"] = "Setup~Projector IP",
+  ["ReloadFrames"] = "Setup~Reload Frames",
+  ["ScreenDown"] = "Status~Screen Down",
+  ["ScreenUp"] = "Status~Screen Up",
+  ["Start"] = "Control~Start",
+  ["Status"] = "Status~Status",
+  ["Stop"] = "Control~Stop",
+  ["SystemOn"] = "Status~System On",
+  ["TestIntro"] = "Setup~Test Intro",
+  ["TestStop"] = "Setup~Test Stop",
+  ["Theme"] = "Style~Theme",
+  ["TimeImageIn"] = "Setup~Time Image In",
+  ["TimeImageOut"] = "Setup~Time Image Out",
+  ["TimeProjector"] = "Setup~Time Projector",
+  ["TimeScreenDown"] = "Setup~Time Screen Down",
+  ["TimeScreenUp"] = "Setup~Time Screen Up",
+  ["UciLayer"] = "Setup~UCI Layer",
+  ["UciName"] = "Setup~UCI Name",
+  ["UciPage"] = "Setup~UCI Page",
+}
+do local BaseGetControlLayout = GetControlLayout
+  local Groups = { Control = true, Status = true, Meter = true, Setup = true, Pins = true, Style = true }
+  local function ok(pn)
+    if type(pn) ~= "string" then return false end
+    local g, rest = pn:match("^([^~]+)~([^~]+)$")
+    return g ~= nil and Groups[g] == true
+  end
+  function GetControlLayout(props)
+    local layout, graphics = BaseGetControlLayout(props)
+    if type(layout) == "table" then
+      for name, entry in pairs(layout) do
+        if type(entry) == "table" and not ok(entry.PrettyName) then
+          local base, idx = name:match("^(.-) (%d+)$")
+          if QCorePretty[name] then entry.PrettyName = QCorePretty[name]
+          elseif base and QCorePretty[base] then entry.PrettyName = QCorePretty[base] .. " " .. idx end
+        end
+      end
+    end
+    return layout, graphics
+  end
+end

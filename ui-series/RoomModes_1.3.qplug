@@ -1,0 +1,753 @@
+-- RoomModes.qplug
+-- By CC
+-- Room modes / scenes for Q-SYS in 8 graphic styles (same family as the other plugins)
+-- Classic, Pills, Dots, Bordered, Track, Compact, Progress, Steps
+--
+-- One press on a mode (e.g. "Video meeting") can:
+--   - load a snapshot
+--   - select a source in the Source Selector
+--   - set the gain step in Gain Styles
+--   - change page in the Main Menu
+--   - mute/unmute microphones
+--   - turn the room on/off (Power On / Power Off)
+--
+-- PINS:
+--   Mode            (in/out) active mode 1..N (0 = none)
+--   Mode Name       (output) name of the active mode
+--   Selected N      (output) one pin per mode
+--   Snapshot Load N (output) trigger -> Snapshot Controller "Load N"
+--   Source Select   (output) -> Source Selector: Select
+--   Gain Step       (output) -> Gain Styles: Step
+--   Menu Page       (output) -> Main Menu: Page
+--   Mic Mute        (output) -> microphone mute
+--   Power On / Off  (output) trigger when the room leaves/enters the Off mode
+--   Active          (output) true when a mode (not Off) is active
+-- v1.3 (2026-11): Q-Core AV standard – category Q-Core AV~, Author Q-Core AV, PrettyName Group~Name, 8 accent colors. Control names unchanged.
+
+PluginInfo = {
+  Name = "Q-Core AV~Room Modes",
+  Version = "1.3",
+  BuildVersion = "1.3.0.0",
+  Id = "2656542f-0c8b-483d-b621-af8d383aa04a",
+  Author = "Q-Core AV",
+  Description = "Room modes/scenes with 8 graphic styles that drive the other plugins – Q-Core AV",
+  ShowDebug = true,
+}
+
+local MAXM = 8
+local MAXSNAP = 16
+local StyleNames = { "Classic", "Pills", "Dots", "Bordered", "Track", "Compact", "Progress", "Steps" }
+local DefaultNames = { "Presentation", "Video meeting", "Hybrid", "Off", "Whiteboard", "Mode 6", "Mode 7", "Mode 8" }
+local MicChoices = { "Unchanged", "Mute", "Unmute" }
+
+local Accents = {
+  ["Purple"]   = { c = {124,58,237}, tint = {237,233,254} },
+  ["Pink"]     = { c = {219,39,119}, tint = {252,231,243} },
+  ["Blue"]     = { c = {37,99,235},  tint = {219,234,254} },
+  ["Green"]    = { c = {16,185,129}, tint = {209,250,229} },
+  ["Orange"]   = { c = {234,88,12},  tint = {255,237,213} },
+  ["Red"]      = { c = {220,38,38},  tint = {254,226,226} },
+  ["Teal"]     = { c = {8,145,178},  tint = {207,250,254} },
+  ["Graphite"] = { c = {55,65,81},   tint = {229,231,235} },
+}
+local C = {
+  card = {255,255,255}, off = {243,244,246}, border = {209,213,219},
+  text = {31,31,41}, muted = {140,145,160},
+  red = {239,68,68}, redTint = {254,226,227},
+}
+local FONT = "Montserrat"
+
+local function P(props, i, key) return props["Mode " .. i .. " " .. key] end
+
+local function ModeName(props, i)
+  local s = P(props, i, "name").Value
+  if s == "" then s = DefaultNames[i] end
+  return s
+end
+
+------------------------------------------------------------------
+-- DESIGN TIME
+------------------------------------------------------------------
+function GetColor(props) return {124,58,237} end
+function GetPrettyName(props) return "Room Modes (" .. props["Style"].Value .. ")" end
+function GetPages(props) return { { name = "Modes" } } end
+
+function GetProperties()
+  local p = {
+    { Name = "Title", Type = "string", Value = "Room mode" },
+    { Name = "Style", Type = "enum", Choices = StyleNames, Value = "Classic" },
+    { Name = "Orientation", Type = "enum", Choices = { "Horizontal", "Vertical" }, Value = "Horizontal" },
+    { Name = "Accent color", Type = "enum", Choices = { "Purple", "Pink", "Blue", "Green", "Orange", "Red", "Teal", "Graphite" }, Value = "Purple" },
+    { Name = "Number of modes", Type = "integer", Min = 2, Max = MAXM, Value = 4 },
+    { Name = "Last mode is Off", Type = "boolean", Value = true },
+    { Name = "Confirm Off (press twice)", Type = "boolean", Value = true },
+    { Name = "Number of snapshots", Type = "integer", Min = 0, Max = MAXSNAP, Value = 4 },
+    { Name = "Show status line", Type = "boolean", Value = true },
+    { Name = "Width (px)", Type = "integer", Min = 200, Max = 1280, Value = 820 },
+    { Name = "Start mode (0 = none)", Type = "integer", Min = 0, Max = MAXM, Value = 0 },
+  }
+  for i = 1, MAXM do
+    table.insert(p, { Name = "Mode " .. i .. " name", Type = "string", Value = DefaultNames[i] })
+    table.insert(p, { Name = "Mode " .. i .. " snapshot (0 = none)", Type = "integer", Min = 0, Max = MAXSNAP, Value = (i <= 4) and i or 0 })
+    table.insert(p, { Name = "Mode " .. i .. " source (-1 = no change, 0 = Off)", Type = "integer", Min = -1, Max = 256, Value = -1 })
+    table.insert(p, { Name = "Mode " .. i .. " gain step (0 = no change)", Type = "integer", Min = 0, Max = 12, Value = 0 })
+    table.insert(p, { Name = "Mode " .. i .. " menu page (0 = no change)", Type = "integer", Min = 0, Max = 10, Value = 0 })
+    table.insert(p, { Name = "Mode " .. i .. " microphones", Type = "enum", Choices = MicChoices, Value = "Unchanged" })
+  end
+  return p
+end
+
+local ModeKeys = { "name", "snapshot (0 = none)", "source (-1 = no change, 0 = Off)",
+                   "gain step (0 = no change)", "menu page (0 = no change)", "microphones" }
+
+function RectifyProperties(props)
+  local N = props["Number of modes"].Value
+  for i = 1, MAXM do
+    for _, k in ipairs(ModeKeys) do props["Mode " .. i .. " " .. k].IsHidden = (i > N) end
+  end
+  props["Confirm Off (press twice)"].IsHidden = not props["Last mode is Off"].Value
+  return props
+end
+
+function GetControls(props)
+  local N = props["Number of modes"].Value
+  local S = math.max(1, props["Number of snapshots"].Value)
+  return {
+    { Name = "Mode",         ControlType = "Knob", ControlUnit = "Integer", Min = 0, Max = N, Count = 1, UserPin = true, PinStyle = "Both" },
+    { Name = "ModeName",     ControlType = "Indicator", IndicatorType = "Text", Count = 1, UserPin = true, PinStyle = "Output" },
+    { Name = "Selected",     ControlType = "Button", ButtonType = "Toggle", Count = N, UserPin = true, PinStyle = "Output" },
+    { Name = "SnapshotLoad", ControlType = "Button", ButtonType = "Trigger", Count = S, UserPin = true, PinStyle = "Output" },
+    { Name = "SourceSelect", ControlType = "Knob", ControlUnit = "Integer", Min = 0, Max = 256, Count = 1, UserPin = true, PinStyle = "Output" },
+    { Name = "GainStep",     ControlType = "Knob", ControlUnit = "Integer", Min = 0, Max = 12, Count = 1, UserPin = true, PinStyle = "Output" },
+    { Name = "MenuPage",     ControlType = "Knob", ControlUnit = "Integer", Min = 0, Max = 10, Count = 1, UserPin = true, PinStyle = "Output" },
+    { Name = "MicMute",      ControlType = "Button", ButtonType = "Toggle", Count = 1, UserPin = true, PinStyle = "Output" },
+    { Name = "PowerOn",      ControlType = "Button", ButtonType = "Trigger", Count = 1, UserPin = true, PinStyle = "Output" },
+    { Name = "PowerOff",     ControlType = "Button", ButtonType = "Trigger", Count = 1, UserPin = true, PinStyle = "Output" },
+    { Name = "Active",       ControlType = "Indicator", IndicatorType = "Led", Count = 1, UserPin = true, PinStyle = "Output" },
+    { Name = "StatusText",   ControlType = "Indicator", IndicatorType = "Text", Count = 1 },
+    { Name = "ModeBtn",      ControlType = "Button", ButtonType = "Toggle", Count = N },
+    { Name = "Num",          ControlType = "Button", ButtonType = "Toggle", Count = N },
+    { Name = "Mark",         ControlType = "Button", ButtonType = "Toggle", Count = N },
+    { Name = "Cycle",        ControlType = "Button", ButtonType = "Trigger", Count = 1 },
+  }
+end
+
+local function Btn(t)
+  local d = { Style = "Button", ButtonStyle = "Toggle", StrokeWidth = 0, StrokeColor = C.border,
+              Font = FONT, FontSize = 15, TextColor = C.text, UnlinkOffColor = true }
+  for k, v in pairs(t) do d[k] = v end
+  return d
+end
+
+function GetControlLayout(props)
+  local style  = props["Style"].Value
+  local N      = props["Number of modes"].Value
+  local A      = Accents[props["Accent color"].Value] or Accents["Purple"]
+  local horiz  = props["Orientation"].Value == "Horizontal"
+  local lastOff = props["Last mode is Off"].Value
+  local status = props["Show status line"].Value
+  local title  = props["Title"].Value
+  local layout, graphics = {}, {}
+  local pad, g = 16, 8
+  local W = horiz and props["Width (px)"].Value or math.min(props["Width (px)"].Value, 360)
+  local H
+  local items = {}
+
+  -- Colors for a mode (the Off mode is red)
+  local function Colors(i)
+    local isOff = lastOff and i == N
+    return {
+      c    = isOff and C.red or A.c,
+      tint = isOff and C.redTint or A.tint,
+      txt  = isOff and C.red or A.c,
+    }
+  end
+
+  ---------------- COMPACT ----------------
+  if style == "Compact" then
+    local bh = 64
+    local y0 = pad
+    if title ~= "" then
+      table.insert(graphics, { Type = "Text", Text = title, Font = FONT, FontSize = 14, Color = C.muted,
+        HTextAlign = "Left", Position = {pad, pad}, Size = {W - 2*pad, 20} })
+      y0 = pad + 24
+    end
+    local offW = lastOff and (horiz and 110 or 0) or 0
+    local cw = W - 2*pad - (offW > 0 and offW + g or 0)
+    layout["Cycle"] = Btn{ ButtonStyle = "Trigger", Legend = "Mode", Color = A.tint, OffColor = A.c,
+      TextColor = C.card, FontSize = 22, FontStyle = "Bold", CornerRadius = 16,
+      Position = {pad, y0}, Size = {cw, bh} }
+    local yNext = y0 + bh + g
+    if lastOff then
+      if horiz then
+        layout["ModeBtn " .. N] = Btn{ Legend = ModeName(props, N), Color = C.red, OffColor = C.card,
+          TextColor = C.red, StrokeWidth = 1, StrokeColor = C.red, CornerRadius = 16, FontSize = 16,
+          Position = {W - pad - offW, y0}, Size = {offW, bh} }
+      else
+        layout["ModeBtn " .. N] = Btn{ Legend = ModeName(props, N), Color = C.red, OffColor = C.card,
+          TextColor = C.red, StrokeWidth = 1, StrokeColor = C.red, CornerRadius = 16, FontSize = 16,
+          Position = {pad, yNext}, Size = {W - 2*pad, 48} }
+        yNext = yNext + 48 + g
+      end
+    end
+    if status then
+      layout["StatusText"] = { Style = "Text", IsReadOnly = true, Color = C.card, TextColor = C.muted,
+        StrokeWidth = 0, Font = FONT, FontSize = 12, HTextAlign = "Left",
+        Position = {pad, yNext}, Size = {W - 2*pad, 20} }
+      yNext = yNext + 20 + g
+    end
+    H = yNext + pad - g
+    table.insert(graphics, 1, { Type = "GroupBox", Fill = C.card, StrokeColor = C.border, StrokeWidth = 1,
+      CornerRadius = 18, Position = {0,0}, Size = {W,H} })
+    return layout, graphics
+  end
+
+  ---------------- GEOMETRY ----------------
+  if horiz then
+    local ih = (style == "Steps") and 84 or 56
+    local x0 = pad
+    local titleH = 0
+    if title ~= "" then
+      table.insert(graphics, { Type = "Text", Text = title, Font = FONT, FontSize = 18, FontStyle = "Bold",
+        Color = C.text, HTextAlign = "Left", Position = {pad, pad + ih/2 - 15}, Size = {160, 30} })
+      x0 = pad + 170
+    end
+    local avail = W - pad - x0
+    local iw = math.floor((avail - (N-1)*g) / N)
+    for i = 1, N do items[i] = { x = x0 + (i-1)*(iw + g), y = pad, w = iw, h = ih } end
+    H = pad + ih + (status and (g + 20) or 0) + pad
+    if status then
+      layout["StatusText"] = { Style = "Text", IsReadOnly = true, Color = C.card, TextColor = C.muted,
+        StrokeWidth = 0, Font = FONT, FontSize = 12, HTextAlign = "Left",
+        Position = {x0, pad + ih + g}, Size = {avail, 20} }
+    end
+  else
+    local ih = 56
+    local y0 = pad
+    if title ~= "" then
+      table.insert(graphics, { Type = "Text", Text = title, Font = FONT, FontSize = 18, FontStyle = "Bold",
+        Color = C.text, HTextAlign = "Left", Position = {pad, pad}, Size = {W - 2*pad, 30} })
+      y0 = pad + 40
+    end
+    for i = 1, N do items[i] = { x = pad, y = y0 + (i-1)*(ih + g), w = W - 2*pad, h = ih } end
+    y0 = y0 + N*(ih + g)
+    if status then
+      layout["StatusText"] = { Style = "Text", IsReadOnly = true, Color = C.card, TextColor = C.muted,
+        StrokeWidth = 0, Font = FONT, FontSize = 12, HTextAlign = "Left",
+        Position = {pad, y0}, Size = {W - 2*pad, 20} }
+      y0 = y0 + 20 + g
+    end
+    H = y0 + pad - g
+  end
+
+  table.insert(graphics, 1, { Type = "GroupBox", Fill = C.card, StrokeColor = C.border, StrokeWidth = 1,
+    CornerRadius = 18, Position = {0,0}, Size = {W,H} })
+
+  ---------------- MODE BUTTONS ----------------
+  local fs = (items[1].w < 110) and 13 or 15
+  local first, last = items[1], items[N]
+
+  if style == "Track" then
+    if horiz then
+      table.insert(graphics, { Type = "GroupBox", Fill = C.border, StrokeWidth = 0,
+        Position = {first.x, first.y + first.h - 3}, Size = {last.x + last.w - first.x, 2} })
+    else
+      table.insert(graphics, { Type = "GroupBox", Fill = C.border, StrokeWidth = 0,
+        Position = {first.x + 1, first.y}, Size = {2, last.y + last.h - first.y} })
+    end
+  end
+
+  for i = 1, N do
+    local r = items[i]
+    local col = Colors(i)
+    local name = ModeName(props, i)
+    local key = "ModeBtn " .. i
+
+    if style == "Classic" then
+      layout[key] = Btn{ Legend = name, FontSize = fs, Color = col.c, OffColor = C.off,
+        CornerRadius = 14, Position = {r.x, r.y}, Size = {r.w, r.h} }
+
+    elseif style == "Pills" then
+      layout[key] = Btn{ Legend = name, FontSize = fs, Color = col.c, OffColor = C.card,
+        StrokeWidth = 1, CornerRadius = r.h/2, Position = {r.x, r.y}, Size = {r.w, r.h} }
+
+    elseif style == "Bordered" then
+      layout[key] = Btn{ Legend = name, FontSize = fs, Color = col.tint, OffColor = C.card,
+        TextColor = col.txt, StrokeWidth = 1, CornerRadius = 0, Position = {r.x, r.y}, Size = {r.w, r.h} }
+
+    elseif style == "Track" then
+      if horiz then
+        layout[key] = Btn{ Legend = name, FontSize = fs, Color = col.tint, OffColor = C.card,
+          CornerRadius = 8, Position = {r.x, r.y}, Size = {r.w, r.h - 10} }
+        layout["Mark " .. i] = Btn{ Legend = "", IsReadOnly = true, Color = col.c, OffColor = C.border,
+          CornerRadius = 3, Position = {r.x + 8, r.y + r.h - 5}, Size = {r.w - 16, 5} }
+      else
+        layout[key] = Btn{ Legend = name, FontSize = fs, Color = col.tint, OffColor = C.card,
+          CornerRadius = 8, HTextAlign = "Left", Margin = 12,
+          Position = {r.x + 12, r.y}, Size = {r.w - 12, r.h} }
+        layout["Mark " .. i] = Btn{ Legend = "", IsReadOnly = true, Color = col.c, OffColor = C.border,
+          CornerRadius = 3, Position = {r.x, r.y + 8}, Size = {4, r.h - 16} }
+      end
+
+    elseif style == "Dots" then
+      if horiz then
+        layout[key] = Btn{ Legend = name, FontSize = fs, Color = C.card, OffColor = C.card,
+          Position = {r.x, r.y}, Size = {r.w, r.h - 16} }
+        layout["Mark " .. i] = Btn{ Legend = "", IsReadOnly = true, Color = col.c, OffColor = C.border,
+          CornerRadius = 5, Position = {r.x + r.w/2 - 5, r.y + r.h - 12}, Size = {10, 10} }
+      else
+        layout["Mark " .. i] = Btn{ Legend = "", IsReadOnly = true, Color = col.c, OffColor = C.border,
+          CornerRadius = 5, Position = {r.x + 6, r.y + r.h/2 - 5}, Size = {10, 10} }
+        layout[key] = Btn{ Legend = name, FontSize = fs, Color = C.card, OffColor = C.card,
+          HTextAlign = "Left", Margin = 8, Position = {r.x + 24, r.y}, Size = {r.w - 24, r.h} }
+      end
+
+    elseif style == "Progress" then
+      local ext = (i < N) and g or 0
+      if horiz then
+        layout[key] = Btn{ Legend = name, FontSize = fs, Color = col.tint, OffColor = C.card,
+          CornerRadius = 8, Position = {r.x, r.y}, Size = {r.w, r.h - 12} }
+        layout["Mark " .. i] = Btn{ Legend = "", IsReadOnly = true, Color = col.c, OffColor = C.off,
+          CornerRadius = 0, Position = {r.x, r.y + r.h - 6}, Size = {r.w + ext, 6} }
+      else
+        layout["Mark " .. i] = Btn{ Legend = "", IsReadOnly = true, Color = col.c, OffColor = C.off,
+          CornerRadius = 0, Position = {r.x, r.y}, Size = {6, r.h + ext} }
+        layout[key] = Btn{ Legend = name, FontSize = fs, Color = col.tint, OffColor = C.card,
+          CornerRadius = 8, HTextAlign = "Left", Margin = 12,
+          Position = {r.x + 14, r.y}, Size = {r.w - 14, r.h} }
+      end
+
+    elseif style == "Steps" then
+      local s = 36
+      local cx, cyy
+      if horiz then
+        cx, cyy = r.x + r.w/2 - s/2, r.y
+        layout[key] = Btn{ Legend = name, FontSize = fs, Color = col.tint, OffColor = C.card,
+          CornerRadius = 8, Position = {r.x, r.y + s + 8}, Size = {r.w, r.h - s - 8} }
+      else
+        cx, cyy = r.x, r.y + r.h/2 - s/2
+        layout[key] = Btn{ Legend = name, FontSize = fs, Color = col.tint, OffColor = C.card,
+          CornerRadius = 8, HTextAlign = "Left", Margin = 12,
+          Position = {r.x + s + 10, r.y}, Size = {r.w - s - 10, r.h} }
+      end
+      layout["Num " .. i] = Btn{ Legend = tostring(i), FontSize = 13, Color = col.c, OffColor = C.card,
+        StrokeWidth = 1, CornerRadius = s/2, Position = {cx, cyy}, Size = {s, s} }
+      if i > 1 then
+        local p = items[i-1]
+        if horiz then
+          local x1 = p.x + p.w/2 + s/2
+          local x2 = r.x + r.w/2 - s/2
+          layout["Mark " .. i] = Btn{ Legend = "", IsReadOnly = true, Color = A.c, OffColor = C.border,
+            CornerRadius = 1, Position = {x1, r.y + s/2 - 1}, Size = {x2 - x1, 3} }
+        else
+          local y1 = p.y + p.h/2 + s/2
+          local y2 = r.y + r.h/2 - s/2
+          layout["Mark " .. i] = Btn{ Legend = "", IsReadOnly = true, Color = A.c, OffColor = C.border,
+            CornerRadius = 1, Position = {r.x + s/2 - 1, y1}, Size = {3, y2 - y1} }
+        end
+      end
+    end
+  end
+
+  return layout, graphics
+end
+
+------------------------------------------------------------------
+-- RUNTIME
+------------------------------------------------------------------
+
+------------------------------------------------------------------
+-- COLOR ENGINE + ACCENT IN
+-- When Lua sets .Color on a button, the color applies to both the on and off state.
+-- The engine therefore keeps track of both colors for every button whose color
+-- is changed at runtime and sets the right color every time the button changes state.
+------------------------------------------------------------------
+do
+  local BaseGetControls = GetControls
+  function GetControls(props)
+    local c = BaseGetControls(props)
+    if props["Accent color"] then
+      table.insert(c, { Name = "AccentIn", ControlType = "Text", Count = 1, UserPin = true, PinStyle = "Input" })
+    end
+    return c
+  end
+end
+
+Paint = { SetOn = function() end, Sync = function() end }
+
+if Controls then
+  local function hx(c) return string.format("#%02X%02X%02X", c[1], c[2], c[3]) end
+  local function rgb(s)
+    local r, g, b = tostring(s or ""):match("#?(%x%x)(%x%x)(%x%x)")
+    if r then return { tonumber(r, 16), tonumber(g, 16), tonumber(b, 16) } end
+  end
+
+  -- Colors from the layout (on/off) per control name
+  local map = {}
+  local ok, base = pcall(GetControlLayout, Properties)
+  if ok and type(base) == "table" then
+    for name, l in pairs(base) do
+      if (l.Style == "Button" or l.Style == "Led") and type(l.Color) == "table" then
+        map[name] = { on = hx(l.Color), off = hx(type(l.OffColor) == "table" and l.OffColor or l.Color) }
+      end
+    end
+  end
+
+  local function resolve(name)
+    local okR, ctl = pcall(function()
+      local b, n = name:match("^(.-) (%d+)$")
+      if b and Controls[b] ~= nil and type(Controls[b]) == "table" then return Controls[b][tonumber(n)] end
+      return Controls[name]
+    end)
+    if okR then return ctl end
+  end
+
+  local list, byName = {}, {}
+  local function apply(t)
+    local on = t.ctrl.Boolean and true or false
+    t.last = on
+    t.ctrl.Color = on and t.on or t.off
+  end
+
+  -- Set the on (and optionally off) color of a control. The engine handles it from then on.
+  Paint.SetOn = function(name, onHex, offHex)
+    local t = byName[name]
+    if not t then
+      local ctrl = resolve(name)
+      if not ctrl then return end
+      local m = map[name]
+      t = { ctrl = ctrl, on = m and m.on or onHex, off = m and m.off or offHex or onHex }
+      byName[name] = t
+      list[#list + 1] = t
+    end
+    if onHex then t.on = onHex end
+    if offHex then t.off = offHex end
+    apply(t)
+  end
+
+  -- Update the color right after Boolean changed (otherwise within 50 ms)
+  Paint.Sync = function(name)
+    local t = byName[name]
+    if t then apply(t) end
+  end
+
+  local watch = Timer.New()
+  watch.EventHandler = function()
+    for _, t in ipairs(list) do
+      if (t.ctrl.Boolean and true or false) ~= t.last then apply(t) end
+    end
+  end
+  watch:Start(0.05)
+
+  -- Accent In: changes the plugin accent color (e.g. from Design Center: AccentHex)
+  if Properties["Accent color"] and Controls.AccentIn then
+    local orig = Accents[Properties["Accent color"].Value]
+    local function tint(c)
+      return { math.floor(c[1] + (255 - c[1]) * 0.85), math.floor(c[2] + (255 - c[2]) * 0.85),
+               math.floor(c[3] + (255 - c[3]) * 0.85) }
+    end
+    local function onAccent(c)
+      local nc = rgb(c.String)
+      if not nc or not orig then return end
+      local oa, ot = hx(orig.c), hx(orig.tint)
+      local na, nt = hx(nc), hx(tint(nc))
+      local function sw(h) if h == oa then return na, true elseif h == ot then return nt, true end return h, false end
+      for name, m in pairs(map) do
+        local prefix = name:match("^(%S+)")
+        if not (AccentSkip and AccentSkip[prefix]) then
+          local on, c1 = sw(m.on)
+          local off, c2 = sw(m.off)
+          if c1 or c2 then Paint.SetOn(name, on, off) end
+        end
+      end
+      CurrentAccent = { c = nc, tint = tint(nc) }
+      if OnAccentChange then OnAccentChange(CurrentAccent) end
+    end
+    Controls.AccentIn.EventHandler = onAccent
+    -- The value survives a restart: apply it once the plugin has started
+    local boot = Timer.New()
+    boot.EventHandler = function(t) t:Stop(); if Controls.AccentIn.String ~= "" then onAccent(Controls.AccentIn) end end
+    boot:Start(0.3)
+  end
+end
+
+
+if Controls then
+  local STYLE   = Properties["Style"].Value
+  local N       = Properties["Number of modes"].Value
+  local LASTOFF = Properties["Last mode is Off"].Value
+  local CONFIRM = LASTOFF and Properties["Confirm Off (press twice)"].Value
+  local NSNAP   = Properties["Number of snapshots"].Value
+  local SnapshotLoad = (math.max(1, NSNAP) == 1) and { Controls.SnapshotLoad } or Controls.SnapshotLoad
+  local cumulative = (STYLE == "Progress" or STYLE == "Steps")
+
+  local modes = {}
+  for i = 1, N do
+    modes[i] = {
+      name  = ModeName(Properties, i),
+      snap  = P(Properties, i, "snapshot (0 = none)").Value,
+      src   = P(Properties, i, "source (-1 = no change, 0 = Off)").Value,
+      gain  = P(Properties, i, "gain step (0 = no change)").Value,
+      menu  = P(Properties, i, "menu page (0 = no change)").Value,
+      mic   = P(Properties, i, "microphones").Value,
+      isOff = LASTOFF and (i == N),
+    }
+  end
+
+  local cur = 0
+  local pendingOff = false
+  local confirmTimer = Timer.New()
+  local statusTimer = Timer.New()
+
+  local function SetStatus(text) Controls.StatusText.String = text end
+
+  -- Updates buttons and graphics
+  local function Draw(i)
+    for k = 1, N do
+      Controls.ModeBtn[k].Boolean  = (k == i)
+      Controls.Selected[k].Boolean = (k == i)
+      Controls.Num[k].Boolean      = (i > 0 and k <= i)
+      Controls.Mark[k].Boolean     = cumulative and (i > 0 and k <= i) or (k == i)
+    end
+    if STYLE == "Compact" then
+      Controls.Cycle.Legend = (i > 0 and not modes[i].isOff) and modes[i].name or "Select mode"
+    end
+  end
+
+  -- Activates a mode and sends everything out to the other plugins
+  local function Apply(i, fromPin)
+    if i < 0 or i > N then return end
+    local wasOff = (cur == 0) or (cur > 0 and modes[cur].isOff)
+    cur = i
+    if not fromPin then Controls.Mode.Value = i end
+    Draw(i)
+
+    if i == 0 then
+      Controls.ModeName.String = ""
+      Controls.Active.Boolean = false
+      SetStatus("No mode selected")
+      return
+    end
+
+    local m = modes[i]
+    Controls.ModeName.String = m.name
+    Controls.Active.Boolean = not m.isOff
+
+    -- Power
+    if m.isOff and not wasOff then Controls.PowerOff:Trigger() end
+    if (not m.isOff) and wasOff then Controls.PowerOn:Trigger() end
+
+    -- Snapshot
+    if m.snap > 0 and m.snap <= NSNAP then SnapshotLoad[m.snap]:Trigger() end
+    -- Source
+    if m.src >= 0 then Controls.SourceSelect.Value = m.src end
+    -- Gain
+    if m.gain > 0 then Controls.GainStep.Value = m.gain end
+    -- Menu
+    if m.menu > 0 then Controls.MenuPage.Value = m.menu end
+    -- Mics
+    if m.mic == "Mute" then Controls.MicMute.Boolean = true
+    elseif m.mic == "Unmute" then Controls.MicMute.Boolean = false end
+
+    -- Status
+    if m.isOff then
+      SetStatus("Shutting down the room…")
+    else
+      SetStatus("Starting " .. m.name .. "…")
+    end
+    statusTimer:Stop()
+    statusTimer.EventHandler = function(t)
+      t:Stop()
+      if cur == i then SetStatus(m.isOff and "The room is off" or (m.name .. " active")) end
+    end
+    statusTimer:Start(2)
+  end
+
+  -- Mode button press (with confirmation for Off)
+  local function Press(i)
+    if modes[i].isOff and CONFIRM and cur ~= i then
+      if not pendingOff then
+        pendingOff = true
+        Controls.ModeBtn[i].Legend = "Press again"
+        Controls.ModeBtn[i].Boolean = false
+        SetStatus("Press again to turn off the room")
+        confirmTimer:Stop()
+        confirmTimer.EventHandler = function(t)
+          t:Stop()
+          pendingOff = false
+          Controls.ModeBtn[i].Legend = modes[i].name
+          Draw(cur)
+          if cur > 0 then SetStatus(modes[cur].isOff and "The room is off" or (modes[cur].name .. " active")) end
+        end
+        confirmTimer:Start(3)
+        return
+      end
+      pendingOff = false
+      confirmTimer:Stop()
+      Controls.ModeBtn[i].Legend = modes[i].name
+    end
+    Apply(i)
+  end
+
+  for i = 1, N do
+    Controls.ModeBtn[i].Legend = modes[i].name
+    Controls.ModeBtn[i].EventHandler = function() Press(i) end
+    Controls.Num[i].EventHandler     = function() Press(i) end
+  end
+
+  -- Compact: large button that cycles through modes (skips Off)
+  Controls.Cycle.EventHandler = function()
+    local last = LASTOFF and (N - 1) or N
+    local n = cur + 1
+    if cur == 0 or (cur > 0 and modes[cur].isOff) or n > last then n = 1 end
+    Apply(n)
+  end
+
+  -- Mode from outside (e.g. schedule, another panel)
+  Controls.Mode.EventHandler = function(c)
+    Apply(math.floor(c.Value + 0.5), true)
+  end
+
+  Apply(Properties["Start mode (0 = none)"].Value)
+end
+
+------------------------------------------------------------------
+-- I/O PAGE
+-- Q-SYS only shows pins for controls that are placed in a layout.
+-- This page collects all pinnable controls that are not shown on the panel page,
+-- so their pins become available (and can be tested in Emulate).
+------------------------------------------------------------------
+do
+  local MainPages  = GetPages
+  local MainLayout = GetControlLayout
+
+  local IO_FONT = "Montserrat"
+  local IO_ACC  = {124,58,237}
+  local IO_OFF  = {243,244,246}
+  local IO_TXT  = {31,31,41}
+  local IO_MUT  = {140,145,160}
+
+  function GetPages(props)
+    local p = MainPages(props)
+    table.insert(p, { name = "I/O" })
+    return p
+  end
+
+  local function IOLayout(props)
+    local main = MainLayout(props)
+    local layout, graphics = {}, {}
+    local list = {}
+    for _, c in ipairs(GetControls(props)) do
+      if c.UserPin then
+        local n = c.Count or 1
+        for i = 1, n do
+          local name = (n == 1) and c.Name or (c.Name .. " " .. i)
+          if not main[name] then table.insert(list, { name = name, def = c }) end
+        end
+      end
+    end
+
+    local pad, cols, cellW, cellH = 16, 3, 280, 32
+    local W = pad * 2 + cols * cellW
+    table.insert(graphics, { Type = "Text", Text = "I/O – connection pins   ·   Q-Core AV", Font = IO_FONT, FontSize = 16,
+      FontStyle = "Bold", Color = IO_TXT, HTextAlign = "Left", Position = {pad, pad}, Size = {W - 2*pad, 24} })
+    table.insert(graphics, { Type = "Text",
+      Text = "Controls used only for wiring. Enable the pins under Control Pins.",
+      Font = IO_FONT, FontSize = 11, Color = IO_MUT, HTextAlign = "Left",
+      Position = {pad, pad + 26}, Size = {W - 2*pad, 18} })
+    local y0 = pad + 54
+
+    for k, item in ipairs(list) do
+      local col = (k - 1) % cols
+      local row = math.floor((k - 1) / cols)
+      local x = pad + col * cellW
+      local y = y0 + row * cellH
+      local d = item.def
+      table.insert(graphics, { Type = "Text", Text = item.name, Font = IO_FONT, FontSize = 12,
+        Color = IO_TXT, HTextAlign = "Left", Position = {x, y + 4}, Size = {140, 20} })
+      local pos, size = {x + 146, y + 2}, {120, 24}
+      local l
+      if d.ControlType == "Button" then
+        l = { Style = "Button", ButtonStyle = (d.ButtonType == "Trigger") and "Trigger" or "Toggle",
+              Legend = "", Color = IO_ACC, OffColor = IO_OFF, UnlinkOffColor = true,
+              StrokeWidth = 0, CornerRadius = 6, Position = pos, Size = {48, 24} }
+      elseif d.ControlType == "Indicator" and d.IndicatorType == "Led" then
+        l = { Style = "Led", Color = IO_ACC, OffColor = IO_OFF, StrokeWidth = 0,
+              Position = {x + 146, y + 6}, Size = {16, 16} }
+      elseif d.ControlType == "Indicator" then
+        l = { Style = "Text", IsReadOnly = true, Font = IO_FONT, FontSize = 11, Color = IO_OFF,
+              TextColor = IO_TXT, StrokeWidth = 0, HTextAlign = "Left", Position = pos, Size = size }
+      else -- Knob / Text
+        l = { Style = "Text", Font = IO_FONT, FontSize = 11, Color = {255,255,255},
+              TextColor = IO_TXT, StrokeWidth = 1, StrokeColor = {209,213,219},
+              HTextAlign = "Center", Position = pos, Size = size }
+      end
+      layout[item.name] = l
+    end
+
+    local rows = math.max(1, math.ceil(#list / cols))
+    local H = y0 + rows * cellH + pad
+    if #list == 0 then
+      table.insert(graphics, { Type = "Text", Text = "All pinnable controls are on the panel page.",
+        Font = IO_FONT, FontSize = 12, Color = IO_MUT, HTextAlign = "Left",
+        Position = {pad, y0}, Size = {W - 2*pad, 20} })
+      H = y0 + 20 + pad
+    end
+    table.insert(graphics, 1, { Type = "GroupBox", Fill = {255,255,255}, StrokeColor = {209,213,219},
+      StrokeWidth = 1, CornerRadius = 14, Position = {0, 0}, Size = {W, H} })
+    return layout, graphics
+  end
+
+  function GetControlLayout(props)
+    local nMain = #MainPages(props)
+    local pi = (props["page_index"] and props["page_index"].Value) or 1
+    if pi > nMain then return IOLayout(props) end
+    return MainLayout(props)
+  end
+end
+
+------------------------------------------------------------------
+-- PRETTY NAMES (Q-Core AV standard: Group~Name, groups Control/Status/Meter/Setup/Pins/Style)
+-- Set on every layout entry (incl. the I/O page); array elements get their number, e.g. "Control~Drop 3".
+-- Control names are unchanged, so scripts and existing designs keep working.
+------------------------------------------------------------------
+QCorePretty = {
+  ["AccentIn"] = "Pins~Accent In",
+  ["Active"] = "Pins~Active",
+  ["Cycle"] = "Control~Cycle",
+  ["GainStep"] = "Pins~Gain Step",
+  ["Mark"] = "Control~Mode Marker",
+  ["MenuPage"] = "Pins~Menu Page",
+  ["MicMute"] = "Pins~Mic Mute",
+  ["Mode"] = "Pins~Mode",
+  ["ModeBtn"] = "Control~Mode Button",
+  ["ModeName"] = "Pins~Mode Name",
+  ["Num"] = "Control~Mode Number",
+  ["PowerOff"] = "Pins~Power Off",
+  ["PowerOn"] = "Pins~Power On",
+  ["Selected"] = "Pins~Selected",
+  ["SnapshotLoad"] = "Pins~Snapshot Load",
+  ["SourceSelect"] = "Pins~Source Select",
+  ["StatusText"] = "Status~Status Text",
+}
+do local BaseGetControlLayout = GetControlLayout
+  local Groups = { Control = true, Status = true, Meter = true, Setup = true, Pins = true, Style = true }
+  local function ok(pn)
+    if type(pn) ~= "string" then return false end
+    local g, rest = pn:match("^([^~]+)~([^~]+)$")
+    return g ~= nil and Groups[g] == true
+  end
+  function GetControlLayout(props)
+    local layout, graphics = BaseGetControlLayout(props)
+    if type(layout) == "table" then
+      for name, entry in pairs(layout) do
+        if type(entry) == "table" and not ok(entry.PrettyName) then
+          local base, idx = name:match("^(.-) (%d+)$")
+          if QCorePretty[name] then entry.PrettyName = QCorePretty[name]
+          elseif base and QCorePretty[base] then entry.PrettyName = QCorePretty[base] .. " " .. idx end
+        end
+      end
+    end
+    return layout, graphics
+  end
+end

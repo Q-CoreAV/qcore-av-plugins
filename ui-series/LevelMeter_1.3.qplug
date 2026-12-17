@@ -1,0 +1,683 @@
+-- LevelMeter.qplug
+-- By CC
+-- Live level meter for Q-SYS in 9 graphic styles (same family as the other plugins + VU)
+-- Classic, Pills, Dots, Bordered, Track, Compact, Progress, Steps, VU
+--
+-- PINS:
+--   Meter In N  (input)   dB value from a Meter, Gain or mixer component meter pin
+--   Clip N      (output)  true on clip (held per setting)
+--   Signal N    (output)  true when the level is above the signal threshold
+--   Clip Reset  (input)   resets clip lamps
+-- v1.3 (2026-11): Q-Core AV standard – category Q-Core AV~, Author Q-Core AV, PrettyName Group~Name. Control names unchanged.
+
+PluginInfo = {
+  Name = "Q-Core AV~Level Meter",
+  Version = "1.3",
+  BuildVersion = "1.3.0.0",
+  Id = "64efc40f-49ed-4062-8cff-9eae469c3cec",
+  Author = "Q-Core AV",
+  Description = "Live level meter with 9 graphic styles – Q-Core AV",
+  ShowDebug = true,
+}
+
+local MAXCH = 8
+local StyleNames = { "Classic", "Pills", "Dots", "Bordered", "Track", "Compact", "Progress", "Steps", "VU" }
+local DefaultNames = { "Mic 1", "Mic 2", "Mic 3", "Mic 4", "Music", "Teams", "Channel 7", "Channel 8" }
+
+local Accents = {
+  ["Purple"] = { c = {124,58,237}, tint = {237,233,254} },
+  ["Pink"] = { c = {219,39,119}, tint = {252,231,243} },
+  ["Blue"]  = { c = {37,99,235},  tint = {219,234,254} },
+  ["Green"] = { c = {16,185,129}, tint = {209,250,229} },
+}
+local C = {
+  card = {255,255,255}, off = {238,240,243}, border = {209,213,219},
+  text = {31,31,41}, muted = {140,145,160},
+  green = {34,197,94}, yellow = {234,179,8}, amber = {245,158,11}, red = {239,68,68},
+}
+local FONT = "Montserrat"
+
+local function Key(base, i, n) if n == 1 then return base end return base .. " " .. i end
+local function Arr(ctrl, n) if n == 1 then return { ctrl } end return ctrl end
+
+local function ChName(props, i)
+  local p = props["Channel " .. i .. " name"]
+  local s = p and p.Value or ""
+  if s == "" then s = DefaultNames[i] end
+  return s
+end
+
+local function Thresholds(props)
+  local S = props["Number of segments"].Value
+  local mn, mx = props["Min dB"].Value, props["Max dB"].Value
+  local t = {}
+  for i = 1, S do t[i] = mn + (i-1) * (mx - mn) / S end
+  return t
+end
+
+------------------------------------------------------------------
+-- DESIGN TIME
+------------------------------------------------------------------
+function GetColor(props) return {34,197,94} end
+function GetPrettyName(props) return "Level Meter (" .. props["Style"].Value .. ")" end
+function GetPages(props) return { { name = "Meters" } } end
+
+function GetProperties()
+  local p = {
+    { Name = "Title", Type = "string", Value = "" },
+    { Name = "Style", Type = "enum", Choices = StyleNames, Value = "Classic" },
+    { Name = "Orientation", Type = "enum", Choices = { "Horizontal", "Vertical" }, Value = "Horizontal" },
+    { Name = "Color scheme", Type = "enum", Choices = { "Standard", "Accent", "Monochrome" }, Value = "Standard" },
+    { Name = "Accent color", Type = "enum", Choices = { "Purple", "Pink", "Blue", "Green" }, Value = "Purple" },
+    { Name = "Number of channels", Type = "integer", Min = 1, Max = MAXCH, Value = 2 },
+    { Name = "Number of segments", Type = "integer", Min = 8, Max = 32, Value = 24 },
+    { Name = "Min dB", Type = "integer", Min = -100, Max = -10, Value = -60 },
+    { Name = "Max dB", Type = "integer", Min = -20, Max = 20, Value = 20 },
+    { Name = "Yellow from (dB)", Type = "integer", Min = -60, Max = 20, Value = 0 },
+    { Name = "Red from (dB)", Type = "integer", Min = -60, Max = 20, Value = 12 },
+    { Name = "Clip at (dB)", Type = "integer", Min = -40, Max = 20, Value = 19 },
+    { Name = "Clip hold (s, 0 = until reset)", Type = "integer", Min = 0, Max = 30, Value = 2 },
+    { Name = "Signal from (dB)", Type = "integer", Min = -100, Max = 0, Value = -40 },
+    { Name = "Fall time (dB/s)", Type = "integer", Min = 5, Max = 200, Value = 30 },
+    { Name = "Peak-hold (s)", Type = "integer", Min = 0, Max = 10, Value = 1 },
+    { Name = "Show numbers", Type = "boolean", Value = true },
+    { Name = "Show scale", Type = "boolean", Value = true },
+    { Name = "Width (px)", Type = "integer", Min = 300, Max = 1280, Value = 820 },
+    { Name = "Height (px)", Type = "integer", Min = 200, Max = 800, Value = 360 },
+  }
+  for i = 1, MAXCH do
+    table.insert(p, { Name = "Channel " .. i .. " name", Type = "string", Value = DefaultNames[i] })
+  end
+  return p
+end
+
+function RectifyProperties(props)
+  local K = props["Number of channels"].Value
+  local vu = props["Style"].Value == "VU"
+  local vert = props["Orientation"].Value == "Vertical"
+  for i = 1, MAXCH do props["Channel " .. i .. " name"].IsHidden = (i > K) end
+  props["Orientation"].IsHidden = vu
+  props["Width (px)"].IsHidden = vu or vert
+  props["Height (px)"].IsHidden = vu or not vert
+  props["Accent color"].IsHidden = (props["Color scheme"].Value == "Standard")
+  return props
+end
+
+function GetControls(props)
+  local K = props["Number of channels"].Value
+  local S = props["Number of segments"].Value
+  return {
+    { Name = "MeterIn",   ControlType = "Knob", ControlUnit = "dB", Min = -100, Max = 20, Count = K, UserPin = true, PinStyle = "Input" },
+    { Name = "Clip",      ControlType = "Button", ButtonType = "Toggle", Count = K, UserPin = true, PinStyle = "Output" },
+    { Name = "Signal",    ControlType = "Button", ButtonType = "Toggle", Count = K, UserPin = true, PinStyle = "Output" },
+    { Name = "ClipReset", ControlType = "Button", ButtonType = "Trigger", Count = 1, UserPin = true, PinStyle = "Input" },
+    { Name = "Value",     ControlType = "Indicator", IndicatorType = "Text", Count = K },
+    { Name = "Seg",       ControlType = "Button", ButtonType = "Toggle", Count = K * S },
+  }
+end
+
+local function Btn(t)
+  local d = { Style = "Button", ButtonStyle = "Toggle", StrokeWidth = 0, StrokeColor = C.border,
+              Legend = "", IsReadOnly = true, UnlinkOffColor = true, OffColor = C.off }
+  for k, v in pairs(t) do d[k] = v end
+  return d
+end
+
+local function Txt(graphics, text, x, y, w, h, size, color, align, bold)
+  table.insert(graphics, { Type = "Text", Text = text, Font = FONT, FontSize = size,
+    FontStyle = bold and "Bold" or "Regular", Color = color or C.text,
+    HTextAlign = align or "Left", Position = {x, y}, Size = {w, h} })
+end
+
+function GetControlLayout(props)
+  local style  = props["Style"].Value
+  local K      = props["Number of channels"].Value
+  local S      = props["Number of segments"].Value
+  local A      = Accents[props["Accent color"].Value] or Accents["Purple"]
+  local scheme = props["Color scheme"].Value
+  local MIN, MAX = props["Min dB"].Value, props["Max dB"].Value
+  local YL, RD = props["Yellow from (dB)"].Value, props["Red from (dB)"].Value
+  local vert   = props["Orientation"].Value == "Vertical" and style ~= "VU"
+  local nums   = props["Show numbers"].Value or style == "Compact"
+  local scale  = props["Show scale"].Value and style ~= "VU"
+  local title  = props["Title"].Value
+  local thr    = Thresholds(props)
+  local layout, graphics = {}, {}
+  local pad = 16
+  local W, H
+
+  local function SegCol(t)
+    if scheme == "Monochrome" then return A.c end
+    if t >= RD then return C.red end
+    if t >= YL then return scheme == "Standard" and C.yellow or C.amber end
+    return scheme == "Standard" and C.green or A.c
+  end
+
+  local tickStep = (MAX - MIN > 60) and 20 or 10
+  local ticks = {}
+  local startTick = math.ceil(MIN / tickStep) * tickStep
+  for db = startTick, MAX, tickStep do table.insert(ticks, db) end
+
+  local top = pad + ((title ~= "") and 36 or 0)
+
+  ---------------- VU (arc) ----------------
+  if style == "VU" then
+    local bw, bh, bg = 220, 150, 12
+    W = pad*2 + K*bw + (K-1)*bg
+    H = top + bh + pad
+    for ch = 1, K do
+      local bx, by = pad + (ch-1)*(bw + bg), top
+      table.insert(graphics, { Type = "GroupBox", Fill = {250,250,252}, StrokeColor = C.off, StrokeWidth = 1,
+        CornerRadius = 14, Position = {bx, by}, Size = {bw, bh} })
+      local cx, cy, R, d = bx + bw/2, by + 118, 88, 10
+      for i = 1, S do
+        local ang = math.rad(160 - (i-1) * (140 / (S-1)))
+        local px = cx + R * math.cos(ang) - d/2
+        local py = cy - R * math.sin(ang) - d/2
+        layout["Seg " .. ((ch-1)*S + i)] = Btn{ Color = SegCol(thr[i]), CornerRadius = d/2,
+          Position = {px, py}, Size = {d, d} }
+      end
+      -- scale marks in the arc
+      for _, db in ipairs(ticks) do
+        local f = (db - MIN) / (MAX - MIN)
+        local ang = math.rad(160 - f * 140)
+        local tx = cx + (R - 22) * math.cos(ang) - 14
+        local ty = cy - (R - 22) * math.sin(ang) - 7
+        Txt(graphics, tostring(db), tx, ty, 28, 14, 9, C.muted, "Center")
+      end
+      if nums then
+        layout[Key("Value", ch, K)] = { Style = "Text", IsReadOnly = true, Color = {250,250,252}, TextColor = C.text,
+          StrokeWidth = 0, Font = FONT, FontSize = 22, FontStyle = "Bold", HTextAlign = "Center",
+          Position = {cx - 50, cy - 42}, Size = {100, 30} }
+      end
+      Txt(graphics, ChName(props, ch), bx, by + bh - 26, bw, 18, 13, C.text, "Center", true)
+      layout[Key("Clip", ch, K)] = Btn{ Color = C.red, CornerRadius = 6, Position = {bx + bw - 22, by + 10}, Size = {12, 12} }
+    end
+    table.insert(graphics, 1, { Type = "GroupBox", Fill = C.card, StrokeColor = C.border, StrokeWidth = 1,
+      CornerRadius = 18, Position = {0,0}, Size = {W,H} })
+    if title ~= "" then Txt(graphics, title, pad, pad, W - 2*pad, 28, 18, C.text, "Left", true) end
+    return layout, graphics
+  end
+
+  ---------------- Shared segment drawer ----------------
+  -- r = meter rectangle, horiz = true if the level grows to the right
+  local function DrawMeter(ch, r, horiz)
+    local len = horiz and r.w or r.h
+    local p = len / S
+    local gap = (style == "Progress" or style == "Compact") and 0 or
+                ((style == "Dots" or style == "Pills") and 3 or 2)
+    for i = 1, S do
+      local key = "Seg " .. ((ch-1)*S + i)
+      local col = SegCol(thr[i])
+      local pos, size, rad = nil, nil, 2
+      local sw = math.max(1, math.floor(p - gap))
+      if horiz then
+        local x = r.x + math.floor((i-1) * p)
+        if style == "Steps" then
+          local hh = math.floor(r.h * (0.3 + 0.7 * i / S))
+          pos, size = {x, r.y + r.h - hh}, {sw, hh}
+        elseif style == "Dots" then
+          local d = math.min(sw, r.h)
+          pos, size, rad = {x, r.y + (r.h - d)/2}, {d, d}, d/2
+        elseif style == "Track" then
+          local th = math.floor(r.h * 0.7)
+          pos, size, rad = {x + sw/2 - 1, r.y + (r.h - th)/2}, {3, th}, 1
+        else
+          pos, size = {x, r.y}, {sw, r.h}
+          if style == "Pills" then rad = math.min(sw, r.h)/2 end
+          if style == "Bordered" or style == "Progress" or style == "Compact" then rad = 0 end
+        end
+      else
+        local y = r.y + r.h - math.floor(i * p)
+        if style == "Steps" then
+          local ww = math.floor(r.w * (0.35 + 0.65 * i / S))
+          pos, size = {r.x + (r.w - ww)/2, y}, {ww, sw}
+        elseif style == "Dots" then
+          local d = math.min(sw, r.w)
+          pos, size, rad = {r.x + (r.w - d)/2, y}, {d, d}, d/2
+        elseif style == "Track" then
+          local tw = math.floor(r.w * 0.7)
+          pos, size, rad = {r.x + (r.w - tw)/2, y + sw/2 - 1}, {tw, 3}, 1
+        else
+          pos, size = {r.x, y}, {r.w, sw}
+          if style == "Pills" then rad = math.min(sw, r.w)/2 end
+          if style == "Bordered" or style == "Progress" or style == "Compact" then rad = 0 end
+        end
+      end
+      local b = { Color = col, CornerRadius = rad, Position = pos, Size = size }
+      if style == "Bordered" then b.StrokeWidth, b.OffColor = 1, C.card end
+      if style == "Track" then b.OffColor = C.border end
+      layout[key] = Btn(b)
+    end
+    if style == "Track" then
+      if horiz then
+        table.insert(graphics, { Type = "GroupBox", Fill = C.off, StrokeWidth = 0,
+          Position = {r.x, r.y + r.h/2 - 1}, Size = {r.w, 2} })
+      else
+        table.insert(graphics, { Type = "GroupBox", Fill = C.off, StrokeWidth = 0,
+          Position = {r.x + r.w/2 - 1, r.y}, Size = {2, r.h} })
+      end
+    end
+  end
+
+  ---------------- HORIZONTAL ----------------
+  if not vert then
+    W = props["Width (px)"].Value
+    local rh = (style == "Steps") and 40 or ((style == "Compact") and 12 or 24)
+    local rowH = (style == "Compact") and 48 or rh
+    local rg = 14
+    local nameW = 110
+    local valW = nums and ((style == "Compact") and 100 or 70) or 0
+    local mx0 = pad + nameW + 10
+    local mx1 = W - pad - 16 - 10 - (valW > 0 and valW + 8 or 0)
+    local y0 = top + (scale and 18 or 0)
+    H = y0 + K*rowH + (K-1)*rg + pad
+
+    if scale then
+      for _, db in ipairs(ticks) do
+        local x = mx0 + (db - MIN) / (MAX - MIN) * (mx1 - mx0)
+        Txt(graphics, tostring(db), x - 15, top, 30, 14, 10, C.muted, "Center")
+      end
+    end
+
+    for ch = 1, K do
+      local ry = y0 + (ch-1)*(rowH + rg)
+      local my = ry + (rowH - rh)/2
+      Txt(graphics, ChName(props, ch), pad, ry + rowH/2 - 10, nameW, 20, 14, C.text, "Left", true)
+      DrawMeter(ch, { x = mx0, y = my, w = mx1 - mx0, h = rh }, true)
+      if valW > 0 then
+        layout[Key("Value", ch, K)] = { Style = "Text", IsReadOnly = true, Color = C.card, TextColor = C.text,
+          StrokeWidth = 0, Font = FONT, FontSize = (style == "Compact") and 24 or 15,
+          FontStyle = "Bold", HTextAlign = "Right",
+          Position = {mx1 + 8, ry + rowH/2 - 16}, Size = {valW, 32} }
+      end
+      layout[Key("Clip", ch, K)] = Btn{ Color = C.red, CornerRadius = 7,
+        Position = {W - pad - 14, ry + rowH/2 - 7}, Size = {14, 14} }
+    end
+
+  ---------------- VERTICAL ----------------
+  else
+    H = props["Height (px)"].Value
+    local cw = (style == "Steps") and 56 or ((style == "Compact") and 14 or 36)
+    local colW = math.max(cw, nums and 64 or 48)
+    local cg = 16
+    local scaleW = scale and 34 or 0
+    local x0 = pad + scaleW
+    W = x0 + K*colW + (K-1)*cg + pad
+    local yClip = top
+    local yVal = top + 20
+    local my0 = top + 20 + (nums and 30 or 0)
+    local my1 = H - pad - 24
+
+    if scale then
+      for _, db in ipairs(ticks) do
+        local y = my1 - (db - MIN) / (MAX - MIN) * (my1 - my0)
+        Txt(graphics, tostring(db), pad - 4, y - 7, scaleW, 14, 10, C.muted, "Right")
+      end
+    end
+
+    for ch = 1, K do
+      local cx = x0 + (ch-1)*(colW + cg)
+      layout[Key("Clip", ch, K)] = Btn{ Color = C.red, CornerRadius = 6,
+        Position = {cx + colW/2 - 6, yClip}, Size = {12, 12} }
+      if nums then
+        layout[Key("Value", ch, K)] = { Style = "Text", IsReadOnly = true, Color = C.card, TextColor = C.text,
+          StrokeWidth = 0, Font = FONT, FontSize = 13, FontStyle = "Bold", HTextAlign = "Center",
+          Position = {cx - 4, yVal}, Size = {colW + 8, 24} }
+      end
+      DrawMeter(ch, { x = cx + (colW - cw)/2, y = my0, w = cw, h = my1 - my0 }, false)
+      Txt(graphics, ChName(props, ch), cx - cg/2, H - pad - 20, colW + cg, 18, 12, C.text, "Center", true)
+    end
+  end
+
+  table.insert(graphics, 1, { Type = "GroupBox", Fill = C.card, StrokeColor = C.border, StrokeWidth = 1,
+    CornerRadius = 18, Position = {0,0}, Size = {W,H} })
+  if title ~= "" then Txt(graphics, title, pad, pad, W - 2*pad, 28, 18, C.text, "Left", true) end
+
+  return layout, graphics
+end
+
+------------------------------------------------------------------
+-- RUNTIME
+------------------------------------------------------------------
+
+------------------------------------------------------------------
+-- COLOR ENGINE + ACCENT IN
+-- When Lua sets .Color on a button, the color applies to both the on and off state.
+-- The engine therefore keeps track of both colors for every button whose color
+-- is changed at runtime and sets the right color every time the button changes state.
+------------------------------------------------------------------
+do
+  local BaseGetControls = GetControls
+  function GetControls(props)
+    local c = BaseGetControls(props)
+    if props["Accent color"] then
+      table.insert(c, { Name = "AccentIn", ControlType = "Text", Count = 1, UserPin = true, PinStyle = "Input" })
+    end
+    return c
+  end
+end
+
+Paint = { SetOn = function() end, Sync = function() end }
+
+if Controls then
+  local function hx(c) return string.format("#%02X%02X%02X", c[1], c[2], c[3]) end
+  local function rgb(s)
+    local r, g, b = tostring(s or ""):match("#?(%x%x)(%x%x)(%x%x)")
+    if r then return { tonumber(r, 16), tonumber(g, 16), tonumber(b, 16) } end
+  end
+
+  -- Colors from the layout (on/off) per control name
+  local map = {}
+  local ok, base = pcall(GetControlLayout, Properties)
+  if ok and type(base) == "table" then
+    for name, l in pairs(base) do
+      if (l.Style == "Button" or l.Style == "Led") and type(l.Color) == "table" then
+        map[name] = { on = hx(l.Color), off = hx(type(l.OffColor) == "table" and l.OffColor or l.Color) }
+      end
+    end
+  end
+
+  local function resolve(name)
+    local okR, ctl = pcall(function()
+      local b, n = name:match("^(.-) (%d+)$")
+      if b and Controls[b] ~= nil and type(Controls[b]) == "table" then return Controls[b][tonumber(n)] end
+      return Controls[name]
+    end)
+    if okR then return ctl end
+  end
+
+  local list, byName = {}, {}
+  local function apply(t)
+    local on = t.ctrl.Boolean and true or false
+    t.last = on
+    t.ctrl.Color = on and t.on or t.off
+  end
+
+  -- Set the on (and optionally off) color of a control. The engine handles it from then on.
+  Paint.SetOn = function(name, onHex, offHex)
+    local t = byName[name]
+    if not t then
+      local ctrl = resolve(name)
+      if not ctrl then return end
+      local m = map[name]
+      t = { ctrl = ctrl, on = m and m.on or onHex, off = m and m.off or offHex or onHex }
+      byName[name] = t
+      list[#list + 1] = t
+    end
+    if onHex then t.on = onHex end
+    if offHex then t.off = offHex end
+    apply(t)
+  end
+
+  -- Update the color right after Boolean changed (otherwise within 50 ms)
+  Paint.Sync = function(name)
+    local t = byName[name]
+    if t then apply(t) end
+  end
+
+  local watch = Timer.New()
+  watch.EventHandler = function()
+    for _, t in ipairs(list) do
+      if (t.ctrl.Boolean and true or false) ~= t.last then apply(t) end
+    end
+  end
+  watch:Start(0.05)
+
+  -- Accent In: changes the plugin accent color (e.g. from Design Center: AccentHex)
+  if Properties["Accent color"] and Controls.AccentIn then
+    local orig = Accents[Properties["Accent color"].Value]
+    local function tint(c)
+      return { math.floor(c[1] + (255 - c[1]) * 0.85), math.floor(c[2] + (255 - c[2]) * 0.85),
+               math.floor(c[3] + (255 - c[3]) * 0.85) }
+    end
+    local function onAccent(c)
+      local nc = rgb(c.String)
+      if not nc or not orig then return end
+      local oa, ot = hx(orig.c), hx(orig.tint)
+      local na, nt = hx(nc), hx(tint(nc))
+      local function sw(h) if h == oa then return na, true elseif h == ot then return nt, true end return h, false end
+      for name, m in pairs(map) do
+        local prefix = name:match("^(%S+)")
+        if not (AccentSkip and AccentSkip[prefix]) then
+          local on, c1 = sw(m.on)
+          local off, c2 = sw(m.off)
+          if c1 or c2 then Paint.SetOn(name, on, off) end
+        end
+      end
+      CurrentAccent = { c = nc, tint = tint(nc) }
+      if OnAccentChange then OnAccentChange(CurrentAccent) end
+    end
+    Controls.AccentIn.EventHandler = onAccent
+    -- The value survives a restart: apply it once the plugin has started
+    local boot = Timer.New()
+    boot.EventHandler = function(t) t:Stop(); if Controls.AccentIn.String ~= "" then onAccent(Controls.AccentIn) end end
+    boot:Start(0.3)
+  end
+end
+
+
+if Controls then
+  local STYLE = Properties["Style"].Value
+  local K     = Properties["Number of channels"].Value
+  local MeterIn = Arr(Controls.MeterIn, K)
+  local Clip = Arr(Controls.Clip, K)
+  local Signal = Arr(Controls.Signal, K)
+  local Value = Arr(Controls.Value, K)
+  local S     = Properties["Number of segments"].Value
+  local MIN   = Properties["Min dB"].Value
+  local CLIP  = Properties["Clip at (dB)"].Value
+  local CHOLD = Properties["Clip hold (s, 0 = until reset)"].Value
+  local SIG   = Properties["Signal from (dB)"].Value
+  local FALL  = Properties["Fall time (dB/s)"].Value
+  local HOLD  = Properties["Peak-hold (s)"].Value
+  local thr   = Thresholds(Properties)
+  local single = (STYLE == "Track")
+  local hasValue = Properties["Show numbers"].Value or STYLE == "Compact"
+
+  local DT = 0.05
+  local now = 0
+  local input, disp, peak, peakT, clipUntil = {}, {}, {}, {}, {}
+  local lastSeg, lastTxt = {}, {}
+
+  for ch = 1, K do
+    input[ch], disp[ch], peak[ch], peakT[ch], clipUntil[ch] = MIN - 1, MIN - 1, MIN - 1, 0, -1
+  end
+
+  local function Index(v)
+    local idx = 0
+    for i = 1, S do
+      if v >= thr[i] then idx = i else break end
+    end
+    return idx
+  end
+
+  local function DrawCh(ch)
+    local idx = Index(disp[ch])
+    local pk = (HOLD > 0) and Index(peak[ch]) or 0
+    local base = (ch-1)*S
+    for i = 1, S do
+      local on
+      if single then on = (i == idx) or (i == pk)
+      else on = (i <= idx) or (i == pk) end
+      local n = base + i
+      if lastSeg[n] ~= on then
+        Controls.Seg[n].Boolean = on
+        lastSeg[n] = on
+      end
+    end
+    if hasValue then
+      local s = (disp[ch] < MIN) and "−∞" or string.format("%.1f", disp[ch])
+      if lastTxt[ch] ~= s then
+        Value[ch].String = s
+        lastTxt[ch] = s
+      end
+    end
+    local clipOn = (CHOLD == 0) and (clipUntil[ch] >= 0) or (now < clipUntil[ch])
+    if Clip[ch].Boolean ~= clipOn then Clip[ch].Boolean = clipOn end
+    local sigOn = disp[ch] >= SIG
+    if Signal[ch].Boolean ~= sigOn then Signal[ch].Boolean = sigOn end
+  end
+
+  for ch = 1, K do
+    MeterIn[ch].EventHandler = function(c)
+      local v = c.Value
+      input[ch] = v
+      if v > disp[ch] then disp[ch] = v end
+      if v >= peak[ch] then peak[ch], peakT[ch] = v, now end
+      if v >= CLIP then clipUntil[ch] = (CHOLD == 0) and 1e9 or (now + CHOLD) end
+    end
+  end
+
+  Controls.ClipReset.EventHandler = function()
+    for ch = 1, K do clipUntil[ch] = -1 end
+  end
+
+  local tick = Timer.New()
+  tick.EventHandler = function()
+    now = now + DT
+    for ch = 1, K do
+      -- Smooth falling meter (instant attack, release per fall time)
+      disp[ch] = math.max(input[ch], disp[ch] - FALL * DT)
+      -- Peak hold, then fall
+      if now - peakT[ch] > HOLD then
+        peak[ch] = math.max(disp[ch], peak[ch] - FALL * DT)
+      end
+      DrawCh(ch)
+    end
+  end
+  tick:Start(DT)
+
+  for ch = 1, K do DrawCh(ch) end
+end
+
+------------------------------------------------------------------
+-- I/O PAGE
+-- Q-SYS only shows pins for controls that are placed in a layout.
+-- This page collects all pinnable controls that are not shown on the panel page,
+-- so their pins become available (and can be tested in Emulate).
+------------------------------------------------------------------
+do
+  local MainPages  = GetPages
+  local MainLayout = GetControlLayout
+
+  local IO_FONT = "Montserrat"
+  local IO_ACC  = {124,58,237}
+  local IO_OFF  = {243,244,246}
+  local IO_TXT  = {31,31,41}
+  local IO_MUT  = {140,145,160}
+
+  function GetPages(props)
+    local p = MainPages(props)
+    table.insert(p, { name = "I/O" })
+    return p
+  end
+
+  local function IOLayout(props)
+    local main = MainLayout(props)
+    local layout, graphics = {}, {}
+    local list = {}
+    for _, c in ipairs(GetControls(props)) do
+      if c.UserPin then
+        local n = c.Count or 1
+        for i = 1, n do
+          local name = (n == 1) and c.Name or (c.Name .. " " .. i)
+          if not main[name] then table.insert(list, { name = name, def = c }) end
+        end
+      end
+    end
+
+    local pad, cols, cellW, cellH = 16, 3, 280, 32
+    local W = pad * 2 + cols * cellW
+    table.insert(graphics, { Type = "Text", Text = "I/O – connection pins   ·   Q-Core AV", Font = IO_FONT, FontSize = 16,
+      FontStyle = "Bold", Color = IO_TXT, HTextAlign = "Left", Position = {pad, pad}, Size = {W - 2*pad, 24} })
+    table.insert(graphics, { Type = "Text",
+      Text = "Controls used only for wiring. Enable the pins under Control Pins.",
+      Font = IO_FONT, FontSize = 11, Color = IO_MUT, HTextAlign = "Left",
+      Position = {pad, pad + 26}, Size = {W - 2*pad, 18} })
+    local y0 = pad + 54
+
+    for k, item in ipairs(list) do
+      local col = (k - 1) % cols
+      local row = math.floor((k - 1) / cols)
+      local x = pad + col * cellW
+      local y = y0 + row * cellH
+      local d = item.def
+      table.insert(graphics, { Type = "Text", Text = item.name, Font = IO_FONT, FontSize = 12,
+        Color = IO_TXT, HTextAlign = "Left", Position = {x, y + 4}, Size = {140, 20} })
+      local pos, size = {x + 146, y + 2}, {120, 24}
+      local l
+      if d.ControlType == "Button" then
+        l = { Style = "Button", ButtonStyle = (d.ButtonType == "Trigger") and "Trigger" or "Toggle",
+              Legend = "", Color = IO_ACC, OffColor = IO_OFF, UnlinkOffColor = true,
+              StrokeWidth = 0, CornerRadius = 6, Position = pos, Size = {48, 24} }
+      elseif d.ControlType == "Indicator" and d.IndicatorType == "Led" then
+        l = { Style = "Led", Color = IO_ACC, OffColor = IO_OFF, StrokeWidth = 0,
+              Position = {x + 146, y + 6}, Size = {16, 16} }
+      elseif d.ControlType == "Indicator" then
+        l = { Style = "Text", IsReadOnly = true, Font = IO_FONT, FontSize = 11, Color = IO_OFF,
+              TextColor = IO_TXT, StrokeWidth = 0, HTextAlign = "Left", Position = pos, Size = size }
+      else -- Knob / Text
+        l = { Style = "Text", Font = IO_FONT, FontSize = 11, Color = {255,255,255},
+              TextColor = IO_TXT, StrokeWidth = 1, StrokeColor = {209,213,219},
+              HTextAlign = "Center", Position = pos, Size = size }
+      end
+      layout[item.name] = l
+    end
+
+    local rows = math.max(1, math.ceil(#list / cols))
+    local H = y0 + rows * cellH + pad
+    if #list == 0 then
+      table.insert(graphics, { Type = "Text", Text = "All pinnable controls are on the panel page.",
+        Font = IO_FONT, FontSize = 12, Color = IO_MUT, HTextAlign = "Left",
+        Position = {pad, y0}, Size = {W - 2*pad, 20} })
+      H = y0 + 20 + pad
+    end
+    table.insert(graphics, 1, { Type = "GroupBox", Fill = {255,255,255}, StrokeColor = {209,213,219},
+      StrokeWidth = 1, CornerRadius = 14, Position = {0, 0}, Size = {W, H} })
+    return layout, graphics
+  end
+
+  function GetControlLayout(props)
+    local nMain = #MainPages(props)
+    local pi = (props["page_index"] and props["page_index"].Value) or 1
+    if pi > nMain then return IOLayout(props) end
+    return MainLayout(props)
+  end
+end
+
+------------------------------------------------------------------
+-- PRETTY NAMES (Q-Core AV standard: Group~Name, groups Control/Status/Meter/Setup/Pins/Style)
+-- Set on every layout entry (incl. the I/O page); array elements get their number, e.g. "Control~Drop 3".
+-- Control names are unchanged, so scripts and existing designs keep working.
+------------------------------------------------------------------
+QCorePretty = {
+  ["AccentIn"] = "Pins~Accent In",
+  ["Clip"] = "Pins~Clip",
+  ["ClipReset"] = "Pins~Clip Reset",
+  ["MeterIn"] = "Pins~Meter In",
+  ["Seg"] = "Meter~Level Segment",
+  ["Signal"] = "Pins~Signal",
+  ["Value"] = "Meter~Value",
+}
+do local BaseGetControlLayout = GetControlLayout
+  local Groups = { Control = true, Status = true, Meter = true, Setup = true, Pins = true, Style = true }
+  local function ok(pn)
+    if type(pn) ~= "string" then return false end
+    local g, rest = pn:match("^([^~]+)~([^~]+)$")
+    return g ~= nil and Groups[g] == true
+  end
+  function GetControlLayout(props)
+    local layout, graphics = BaseGetControlLayout(props)
+    if type(layout) == "table" then
+      for name, entry in pairs(layout) do
+        if type(entry) == "table" and not ok(entry.PrettyName) then
+          local base, idx = name:match("^(.-) (%d+)$")
+          if QCorePretty[name] then entry.PrettyName = QCorePretty[name]
+          elseif base and QCorePretty[base] then entry.PrettyName = QCorePretty[base] .. " " .. idx end
+        end
+      end
+    end
+    return layout, graphics
+  end
+end
